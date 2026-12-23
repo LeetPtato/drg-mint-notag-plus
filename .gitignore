@@ -1,6 +1,8 @@
 # Build output
 /hook/target
 /target
+/dist
+oo2core_*.dll
 
 # Windows
 [Dd]esktop.ini

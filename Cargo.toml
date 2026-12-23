@@ -6,8 +6,8 @@ members = [
 ]
 
 [workspace.package]
-repository = "https://github.com/Strappazzon/drg-mint-notag"
-authors = ["trumank", "jieyouxu", "Strappazzon"]
+repository = "https://github.com/LeetPtato/drg-mint-notag-plus"
+authors = ["trumank", "jieyouxu", "Strappazzon", "LeetPtato"]
 license = "MIT"
 version = "0.3.4"
 edition = "2021"
@@ -31,7 +31,7 @@ build = "src/build.rs"
 [features]
 default = ["hook", "oodle"]
 hook = ["dep:hook"]
-oodle = ["repak/oodle_implicit_dynamic"]
+oodle = ["repak/oodle_explicit", "dep:libloading"]
 debug = ["egui/deadlock_detection", "egui/extra_debug_asserts", "egui/extra_asserts"]
 
 [build-dependencies]
@@ -58,6 +58,7 @@ image = { version = "0.24.7", default-features = false, features = ["ico", "jpeg
 indexmap = { version = "=2.11.4", features = ["serde"] }
 inventory = "0.3.22"
 itertools = "0.15.0"
+libloading = { version = "=0.8.1", optional = true }
 mint_lib = { path = "mint_lib" }
 modio = { git = "https://github.com/trumank/modio-rs.git", branch = "dev", default-features = false, features = ["rustls-tls"] }
 obake = { version = "1.0.5", features = ["serde"] }

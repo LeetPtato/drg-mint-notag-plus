@@ -118,6 +118,97 @@ impl ModioMod {
     }
 }
 
+fn get_local_last_updated(
+    prov: &ModioCache,
+    mod_: &ModioMod,
+    pinned_modfile_id: Option<u32>,
+    blob_cache: &BlobCache,
+) -> Option<u64> {
+    if let Some(file_id) = pinned_modfile_id {
+        return prov
+            .modfile_blobs
+            .get(&file_id)
+            .and_then(|blob| blob_cache.get_blob_mtime(blob));
+    }
+
+    if let Some(latest_id) = mod_.latest_modfile
+        && let Some(ts) = prov
+            .modfile_blobs
+            .get(&latest_id)
+            .and_then(|blob| blob_cache.get_blob_mtime(blob))
+    {
+        return Some(ts);
+    }
+
+    mod_.modfiles
+        .iter()
+        .filter_map(|f| prov.modfile_blobs.get(&f.id))
+        .filter_map(|blob| blob_cache.get_blob_mtime(blob))
+        .max()
+}
+
+pub(crate) fn is_latest_modfile_downloaded(
+    mod_id: u32,
+    cache: &ProviderCache,
+    blob_cache: &BlobCache,
+) -> bool {
+    let lock = cache.read().unwrap();
+    let Some(prov) = lock.get::<ModioCache>(MODIO_PROVIDER_ID) else {
+        return false;
+    };
+    let Some(mod_) = prov.mods.get(&mod_id) else {
+        return false;
+    };
+    let Some(latest_id) = mod_.latest_modfile else {
+        return false;
+    };
+    prov.modfile_blobs
+        .get(&latest_id)
+        .and_then(|b| blob_cache.get_blob_mtime(b))
+        .is_some()
+}
+
+pub(crate) fn is_mod_update_pending(
+    url: &str,
+    pending_modio_ids: &HashSet<u32>,
+    cache: &ProviderCache,
+    blob_cache: &BlobCache,
+) -> bool {
+    let Some(captures) = re_mod().captures(url) else {
+        return false;
+    };
+    if captures.name("modfile_id").is_some() {
+        return false;
+    }
+    let lock = cache.read().unwrap();
+    let Some(prov) = lock.get::<ModioCache>(MODIO_PROVIDER_ID) else {
+        return false;
+    };
+    let mod_id = if let Some(mod_id) = captures.name("mod_id") {
+        mod_id.as_str().parse::<u32>().ok()
+    } else if let Some(name_id) = captures.name("name_id") {
+        prov.mod_id_map.get(name_id.as_str()).copied()
+    } else {
+        None
+    };
+    let Some(mod_id) = mod_id else {
+        return false;
+    };
+    if !pending_modio_ids.contains(&mod_id) {
+        return false;
+    }
+    let Some(mod_) = prov.mods.get(&mod_id) else {
+        return false;
+    };
+    let Some(latest_id) = mod_.latest_modfile else {
+        return false;
+    };
+    prov.modfile_blobs
+        .get(&latest_id)
+        .and_then(|b| blob_cache.get_blob_mtime(b))
+        .is_none()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModioModResponse {
     id: u32,
@@ -372,6 +463,7 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         spec: &ModSpecification,
         update: bool,
         cache: ProviderCache,
+        blob_cache: &BlobCache,
     ) -> Result<ModResponse> {
         if spec.url.contains("?preview=") {
             bail!("Preview mod links cannot be added directly, please subscribe to the mod on mod.io and and then use the non-preview link.");
@@ -404,11 +496,12 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         let url = &spec.url;
         let captures = re_mod().captures(url).context("invalid modio URL {url}")?;
 
-        if let (Some(mod_id), Some(_modfile_id)) =
+        if let (Some(mod_id), Some(modfile_id)) =
             (captures.name("mod_id"), captures.name("modfile_id"))
         {
             // both mod ID and modfile ID specified, but not necessarily name
             let mod_id = mod_id.as_str().parse::<u32>().unwrap();
+            let pinned_modfile_id = modfile_id.as_str().parse::<u32>().ok();
 
             let mod_ =
                 if let Some(mod_) = read_cache(&cache, update, |c| c.mods.get(&mod_id).cloned()) {
@@ -485,6 +578,14 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                 deps
             };
 
+            let last_updated = cache
+                .read()
+                .unwrap()
+                .get::<ModioCache>(MODIO_PROVIDER_ID)
+                .and_then(|prov| {
+                    get_local_last_updated(prov, &mod_, pinned_modfile_id, blob_cache)
+                });
+
             Ok(ModResponse::Resolve(ModInfo {
                 provider: MODIO_PROVIDER_ID,
                 spec: format_spec(&mod_.name_id, mod_id, None),
@@ -499,6 +600,7 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                 suggested_dependencies: deps,
                 modio_tags: Some(process_modio_tags(&mod_.tags)),
                 modio_id: Some(mod_id),
+                last_updated,
             }))
         } else if let Some(mod_id) = captures.name("mod_id") {
             // only mod ID specified, use latest version (either cached local or remote depending)
@@ -650,12 +752,13 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                     let blob = blob_cache.write(&cursor.into_inner())?;
                     let path = blob_cache.get_path(&blob).unwrap();
 
-                    cache
-                        .write()
-                        .unwrap()
-                        .get_mut::<ModioCache>(MODIO_PROVIDER_ID)
-                        .modfile_blobs
-                        .insert(modfile_id, blob);
+                    {
+                        let mut lock = cache.write().unwrap();
+                        lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID)
+                            .modfile_blobs
+                            .insert(modfile_id, blob);
+                        lock.save()?;
+                    }
 
                     if let Some(tx) = tx {
                         tx.send(FetchProgress::Complete {
@@ -673,21 +776,29 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         }
     }
 
-    async fn update_cache(&self, cache: ProviderCache) -> Result<()> {
+    async fn update_cache(
+        &self,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+    ) -> Result<HashSet<u32>> {
         use futures::stream::{self, StreamExt, TryStreamExt};
 
         let now = SystemTime::now();
 
-        let (last_update, name_map) = {
+        let (last_update, name_map, previous_latest) = {
             let cache = cache.read().unwrap();
             let Some(prov) = cache.get::<ModioCache>(MODIO_PROVIDER_ID) else {
-                return Ok(()); // no existing mods, nothing to update
+                return Ok(HashSet::new()); // no existing mods, nothing to update
             };
             (
                 prov.last_update_time,
                 prov.mods
                     .iter()
                     .map(|(id, mod_)| (*id, mod_.name_id.clone()))
+                    .collect::<HashMap<_, _>>(),
+                prov.mods
+                    .iter()
+                    .map(|(id, mod_)| (*id, mod_.latest_modfile))
                     .collect::<HashMap<_, _>>(),
             )
         };
@@ -720,11 +831,12 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         pub async fn resolve_mod<M: DrgModio>(
             prov: &ModioProvider<M>,
             cache: ProviderCache,
+            blob_cache: &BlobCache,
             original_spec: ModSpecification,
         ) -> Result<(ModSpecification, ModInfo)> {
             let mut spec = original_spec.clone();
             loop {
-                match prov.resolve_mod(&spec, true, cache.clone()).await? {
+                match prov.resolve_mod(&spec, true, cache.clone(), blob_cache).await? {
                     ModResponse::Resolve(m) => {
                         return Ok((original_spec, m));
                     }
@@ -737,7 +849,7 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
             for (u, m) in stream::iter(
                 to_resolve
                     .iter()
-                    .map(|u| resolve_mod(self, cache.clone(), u.to_owned())),
+                    .map(|u| resolve_mod(self, cache.clone(), blob_cache, u.to_owned())),
             )
             .boxed()
             .buffer_unordered(5)
@@ -759,16 +871,49 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
 
         let mut lock = cache.write().unwrap();
         let c = lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID);
-        c.last_update_time = Some(now);
 
-        Ok(())
+        let pending_updates = c
+            .mods
+            .iter()
+            .filter_map(|(&mod_id, mod_)| {
+                let latest_id = mod_.latest_modfile?;
+                let latest_downloaded = c
+                    .modfile_blobs
+                    .get(&latest_id)
+                    .and_then(|b| blob_cache.get_blob_mtime(b))
+                    .is_some();
+                if latest_downloaded {
+                    return None;
+                }
+                let latest_changed = previous_latest
+                    .get(&mod_id)
+                    .map_or(false, |&prev| prev != Some(latest_id));
+                let has_previous_blob = mod_.modfiles.iter().any(|f| {
+                    c.modfile_blobs
+                        .get(&f.id)
+                        .and_then(|b| blob_cache.get_blob_mtime(b))
+                        .is_some()
+                });
+                (latest_changed || has_previous_blob).then_some(mod_id)
+            })
+            .collect::<HashSet<_>>();
+
+        c.last_update_time = Some(now);
+        lock.save()?;
+
+        Ok(pending_updates)
     }
 
     async fn check(&self) -> Result<()> {
         self.modio.check().await
     }
 
-    fn get_mod_info(&self, spec: &ModSpecification, cache: ProviderCache) -> Option<ModInfo> {
+    fn get_mod_info(
+        &self,
+        spec: &ModSpecification,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+    ) -> Option<ModInfo> {
         let url = &spec.url;
         let captures = re_mod().captures(url)?;
 
@@ -782,6 +927,10 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         } else {
             None
         }?;
+
+        let pinned_modfile_id = captures
+            .name("modfile_id")
+            .and_then(|m| m.as_str().parse::<u32>().ok());
 
         let mod_ = prov.mods.get(&mod_id)?;
 
@@ -810,6 +959,7 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
             suggested_dependencies: deps,
             modio_tags: Some(process_modio_tags(&mod_.tags)),
             modio_id: Some(mod_id),
+            last_updated: get_local_last_updated(prov, mod_, pinned_modfile_id, blob_cache),
         })
     }
 
@@ -980,12 +1130,16 @@ mod test {
             VersionAnnotatedCache::default(),
         )));
 
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blob_cache = BlobCache::new(temp_dir.path());
+
         let modio_provider = ModioProvider::new(mock);
         let resolved_mod = modio_provider
             .resolve_mod(
                 &ModSpecification::new("https://mod.io/g/drg/m/test-mod".to_string()),
                 false,
                 cache.clone(),
+                &blob_cache,
             )
             .await
             .unwrap();
@@ -995,9 +1149,27 @@ mod test {
             _ => unreachable!(),
         };
         let _resolved_mod = modio_provider
-            .resolve_mod(&resolved_mod, false, cache.clone())
+            .resolve_mod(&resolved_mod, false, cache.clone(), &blob_cache)
             .await
             .unwrap();
+        let resolved_info = match _resolved_mod {
+            ModResponse::Resolve(info) => info,
+            _ => unreachable!(),
+        };
+        assert_eq!(resolved_info.last_updated, None);
+
+        let blob = blob_cache.write(b"dummy").unwrap();
+        {
+            let mut lock = cache.write().unwrap();
+            lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID)
+                .modfile_blobs
+                .insert(5, blob);
+        }
+        assert!(modio_provider
+            .get_mod_info(&resolved_mod, cache.clone(), &blob_cache)
+            .unwrap()
+            .last_updated
+            .is_some());
         let lock = cache.read().unwrap();
         let modio_cache = lock.get::<ModioCache>(MODIO_PROVIDER_ID).unwrap();
 
@@ -1015,5 +1187,166 @@ mod test {
                 .into_iter()
                 .collect()
         );
+    }
+
+    #[tokio::test]
+    async fn test_update_cache_identifies_pending_updates() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blob_cache = BlobCache::new(temp_dir.path());
+        let blob_5 = blob_cache.write(b"v1").unwrap();
+        let blob_10 = blob_cache.write(b"current").unwrap();
+
+        let cache = Arc::new(RwLock::new(ConfigWrapper::<VersionAnnotatedCache>::memory(
+            VersionAnnotatedCache::default(),
+        )));
+        {
+            let mut lock = cache.write().unwrap();
+            let c = lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID);
+            c.mod_id_map.insert("mod-a".to_string(), 3);
+            c.mod_id_map.insert("mod-b".to_string(), 4);
+            c.dependencies.insert(3, vec![]);
+            c.dependencies.insert(4, vec![]);
+            c.mods.insert(
+                3,
+                ModioMod {
+                    name_id: "mod-a".to_string(),
+                    name: "Mod A".to_string(),
+                    latest_modfile: Some(5),
+                    modfiles: vec![ModioFile {
+                        id: 5,
+                        date_added: 100,
+                        version: None,
+                        changelog: None,
+                    }],
+                    tags: HashSet::new(),
+                },
+            );
+            c.mods.insert(
+                4,
+                ModioMod {
+                    name_id: "mod-b".to_string(),
+                    name: "Mod B".to_string(),
+                    latest_modfile: Some(10),
+                    modfiles: vec![ModioFile {
+                        id: 10,
+                        date_added: 200,
+                        version: None,
+                        changelog: None,
+                    }],
+                    tags: HashSet::new(),
+                },
+            );
+            c.modfile_blobs.insert(5, blob_5);
+            c.modfile_blobs.insert(10, blob_10);
+        }
+
+        let mut mock = MockDrgModio::new();
+        let mut call_idx = 0usize;
+        mock.expect_fetch_mod_updates_since()
+            .times(3)
+            .returning(move |_, _| {
+                call_idx += 1;
+                if call_idx == 1 {
+                    Ok(HashSet::from([3, 4]))
+                } else {
+                    Ok(HashSet::new())
+                }
+            });
+        mock.expect_fetch_mod().returning(|id| match id {
+            3 => Ok(ModioMod {
+                name_id: "mod-a".to_string(),
+                name: "Mod A".to_string(),
+                latest_modfile: Some(6),
+                modfiles: vec![
+                    ModioFile {
+                        id: 5,
+                        date_added: 100,
+                        version: None,
+                        changelog: None,
+                    },
+                    ModioFile {
+                        id: 6,
+                        date_added: 300,
+                        version: None,
+                        changelog: None,
+                    },
+                ],
+                tags: HashSet::new(),
+            }),
+            4 => Ok(ModioMod {
+                name_id: "mod-b".to_string(),
+                name: "Mod B".to_string(),
+                latest_modfile: Some(10),
+                modfiles: vec![ModioFile {
+                    id: 10,
+                    date_added: 200,
+                    version: None,
+                    changelog: None,
+                }],
+                tags: HashSet::new(),
+            }),
+            _ => bail!("unexpected mod id {id}"),
+        });
+        mock.expect_fetch_dependencies()
+            .returning(|_| Ok(vec![]));
+
+        let modio_provider = ModioProvider::new(mock);
+
+        let pending = modio_provider
+            .update_cache(cache.clone(), &blob_cache)
+            .await
+            .unwrap();
+        assert_eq!(pending, HashSet::from([3]));
+        assert!(is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a#3",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+        assert!(is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+        assert!(!is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a#3/5",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+        assert!(!is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-b#4",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+
+        let pending2 = modio_provider
+            .update_cache(cache.clone(), &blob_cache)
+            .await
+            .unwrap();
+        assert_eq!(pending2, HashSet::from([3]));
+
+        let blob_6 = blob_cache.write(b"v2").unwrap();
+        {
+            let mut lock = cache.write().unwrap();
+            lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID)
+                .modfile_blobs
+                .insert(6, blob_6);
+        }
+        assert!(is_latest_modfile_downloaded(3, &cache, &blob_cache));
+        assert!(!is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a#3",
+            &pending2,
+            &cache,
+            &blob_cache,
+        ));
+
+        let pending3 = modio_provider
+            .update_cache(cache.clone(), &blob_cache)
+            .await
+            .unwrap();
+        assert!(pending3.is_empty());
     }
 }

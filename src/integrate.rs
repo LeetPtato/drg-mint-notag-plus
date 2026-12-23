@@ -170,7 +170,7 @@ pub fn integrate<P: AsRef<Path>>(
         kind: IntegrationErrKind::Generic(e.into()),
     })?;
     let mut fsd_pak_reader = BufReader::new(fsd_pak_file);
-    let fsd_pak = repak::PakBuilder::new()
+    let fsd_pak = crate::pak_builder()
         .reader(&mut fsd_pak_reader)
         .map_err(|e| IntegrationErr {
             mod_ctxt: None,
@@ -309,7 +309,7 @@ pub fn integrate<P: AsRef<Path>>(
         })?;
     }
 
-    let mut mod_pak = repak::PakBuilder::new()
+    let mut mod_pak = crate::pak_builder()
         .compression([repak::Compression::Zlib])
         .writer(
             BufWriter::new(
@@ -364,7 +364,7 @@ pub fn integrate<P: AsRef<Path>>(
                 kind: IntegrationErrKind::Generic(e),
             }
         })?;
-        let pak = repak::PakBuilder::new()
+        let pak = crate::pak_builder()
             .reader(&mut buf)
             .map_err(|e| IntegrationErr {
                 mod_ctxt: Some(mod_info.clone()),
@@ -460,7 +460,7 @@ pub fn integrate<P: AsRef<Path>>(
     }
 
     let mut int_pak_reader = Cursor::new(include_bytes!("../assets/integration.pak"));
-    let int_pak = repak::PakBuilder::new()
+    let int_pak = crate::pak_builder()
         .reader(&mut int_pak_reader)
         .map_err(|e| IntegrationErr {
             mod_ctxt: None,

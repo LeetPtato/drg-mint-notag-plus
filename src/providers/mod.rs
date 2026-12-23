@@ -16,6 +16,7 @@ use std::io::{Read, Seek};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type Providers = RwLock<HashMap<&'static str, Arc<dyn ModProvider>>>;
 
@@ -203,7 +204,7 @@ impl ModStore {
         loop {
             match self
                 .get_provider(&spec.url)?
-                .resolve_mod(&spec, update, self.cache.clone())
+                .resolve_mod(&spec, update, self.cache.clone(), &self.blob_cache)
                 .await?
             {
                 ModResponse::Resolve(m) => {
@@ -267,19 +268,40 @@ impl ModStore {
             .await
     }
 
-    pub async fn update_cache(&self) -> Result<()> {
+    pub async fn update_cache(&self) -> Result<HashSet<u32>> {
+        self.blob_cache.clear_timestamps();
         let providers = self.providers.read().unwrap().clone();
+        let mut pending_updates = HashSet::new();
         for (name, provider) in providers.iter() {
             info!("updating cache for {name} provider");
-            provider.update_cache(self.cache.clone()).await?;
+            let updated = provider
+                .update_cache(self.cache.clone(), &self.blob_cache)
+                .await?;
+            pending_updates.extend(updated);
         }
-        Ok(())
+        Ok(pending_updates)
+    }
+
+    pub fn has_pending_update(
+        &self,
+        spec: &ModSpecification,
+        pending_modio_ids: &HashSet<u32>,
+    ) -> bool {
+        if pending_modio_ids.is_empty() {
+            return false;
+        }
+        modio::is_mod_update_pending(&spec.url, pending_modio_ids, &self.cache, &self.blob_cache)
+    }
+
+    pub fn retain_pending_updates(&self, pending_modio_ids: &mut HashSet<u32>) {
+        pending_modio_ids
+            .retain(|&id| !modio::is_latest_modfile_downloaded(id, &self.cache, &self.blob_cache));
     }
 
     pub fn get_mod_info(&self, spec: &ModSpecification) -> Option<ModInfo> {
         self.get_provider(&spec.url)
             .ok()?
-            .get_mod_info(spec, self.cache.clone())
+            .get_mod_info(spec, self.cache.clone(), &self.blob_cache)
     }
 
     pub fn is_pinned(&self, spec: &ModSpecification) -> bool {
@@ -386,6 +408,7 @@ pub struct ModInfo {
     pub suggested_dependencies: Vec<ModSpecification>, // ModResponse
     pub modio_tags: Option<ModioTags>,                 // only available for mods from mod.io
     pub modio_id: Option<u32>,                         // only available for mods from mod.io
+    pub last_updated: Option<u64>, // unix timestamp in seconds when last downloaded/updated on local PC
 }
 
 /// Tags from mod.io.
@@ -475,6 +498,7 @@ pub trait ModProvider: Send + Sync {
         spec: &ModSpecification,
         update: bool,
         cache: ProviderCache,
+        blob_cache: &BlobCache,
     ) -> Result<ModResponse>;
     async fn fetch_mod(
         &self,
@@ -484,10 +508,19 @@ pub trait ModProvider: Send + Sync {
         blob_cache: &BlobCache,
         tx: Option<Sender<FetchProgress>>,
     ) -> Result<PathBuf>;
-    async fn update_cache(&self, cache: ProviderCache) -> Result<()>;
+    async fn update_cache(
+        &self,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+    ) -> Result<HashSet<u32>>;
     /// Check if provider is configured correctly
     async fn check(&self) -> Result<()>;
-    fn get_mod_info(&self, spec: &ModSpecification, cache: ProviderCache) -> Option<ModInfo>;
+    fn get_mod_info(
+        &self,
+        spec: &ModSpecification,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+    ) -> Option<ModInfo>;
     fn is_pinned(&self, spec: &ModSpecification, cache: ProviderCache) -> bool;
     fn get_version_name(&self, spec: &ModSpecification, cache: ProviderCache) -> Option<String>;
 }
@@ -558,17 +591,19 @@ pub struct BlobRef(String);
 #[derive(Debug, Clone)]
 pub struct BlobCache {
     path: PathBuf,
+    timestamps: Arc<RwLock<HashMap<PathBuf, Option<u64>>>>,
 }
 
 impl BlobCache {
-    fn new<P: AsRef<Path>>(path: P) -> Self {
+    pub(crate) fn new<P: AsRef<Path>>(path: P) -> Self {
         fs::create_dir(&path).ok();
         Self {
             path: path.as_ref().to_path_buf(),
+            timestamps: Default::default(),
         }
     }
 
-    fn write(&self, blob: &[u8]) -> Result<BlobRef> {
+    pub(crate) fn write(&self, blob: &[u8]) -> Result<BlobRef> {
         use sha2::{Digest, Sha256};
 
         let mut hasher = Sha256::new();
@@ -576,8 +611,18 @@ impl BlobCache {
         let hash = hex::encode(hasher.finalize());
 
         let tmp = self.path.join(format!(".{hash}"));
+        let final_path = self.path.join(&hash);
         fs::write(&tmp, blob)?;
-        fs::rename(tmp, self.path.join(&hash))?;
+        fs::rename(tmp, &final_path)?;
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        self.timestamps
+            .write()
+            .unwrap()
+            .insert(final_path, now_secs);
 
         Ok(BlobRef(hash))
     }
@@ -585,6 +630,31 @@ impl BlobCache {
     fn get_path(&self, blob: &BlobRef) -> Option<PathBuf> {
         let path = self.path.join(&blob.0);
         path.exists().then_some(path)
+    }
+
+    pub(crate) fn clear_timestamps(&self) {
+        self.timestamps.write().unwrap().clear();
+    }
+
+    pub(crate) fn get_blob_mtime(&self, blob: &BlobRef) -> Option<u64> {
+        let path = self.path.join(&blob.0);
+        self.get_path_mtime(&path)
+    }
+
+    pub(crate) fn get_path_mtime(&self, path: &Path) -> Option<u64> {
+        if let Some(&cached) = self.timestamps.read().unwrap().get(path) {
+            return cached;
+        }
+        let mtime = fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        self.timestamps
+            .write()
+            .unwrap()
+            .insert(path.to_path_buf(), mtime);
+        mtime
     }
 }
 

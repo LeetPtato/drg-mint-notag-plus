@@ -5,7 +5,7 @@
 </div>
 
 <div align="center">
-  <strong>mint-notag</strong>
+  <strong>mint-notag-plus</strong>
 </div>
 
 <p align="center">
@@ -14,52 +14,66 @@
 
 ## About
 
-This a fork of mint with some modifications.
+`drg-mint-notag-plus` (`mint-notag-plus`) is a fork of [trumank/mint](https://github.com/trumank/mint), building upon the changes from [Strappazzon/drg-mint-notag](https://github.com/Strappazzon/drg-mint-notag) (`v0.3.4`) with additional quality-of-life enhancements.
 
-Changes or merges since [upstream/master @ 940e7aa](https://github.com/trumank/mint/tree/940e7aaf960dc4280fc0442a6c7f87afec440c0c):
+It focuses on faster mod-list organization, tag filtering, pending mod update workflows, and local update timestamps while remaining drop-in compatible with existing `mint-notag` profiles and configuration (using the same `mint` config and cache directories).
+
+## What's New in `mint-notag-plus`
+
+Changes since [`Strappazzon/drg-mint-notag` @ `v0.3.4`](https://github.com/Strappazzon/drg-mint-notag/releases/tag/v0.3.4):
+
+- **Tag Include / Exclude Filter (`Filter` menu)**
+  - Filter the mod list by including (`+`) or excluding (`-`) mod.io tags (`Verified`, `Approved`, `Sandbox`, `RequiredByAll`, `Optional`, `QoL`, `Gameplay`, `Audio`, `Visual`, `Framework`)
+  - Supports matching `All` or `Any` included tags (with excludes always taking precedence)
+  - Quickly reset active filters via the `Clear` button or by right-clicking `Filter`
+- **Pending Update Detection & Confirmation**
+  - `Update cache` detects mods with newer mod.io files not yet downloaded on your PC
+  - Marks mods with pending updates using a green upward arrow beside the mod name
+  - Changes `Apply changes` to `Update mods (#)` when enabled mods in the active profile have pending updates, opening a confirmation window listing clickable links to every mod being updated
+- **Local "Last Updated" Timestamps & Sorting**
+  - Permanently shows how long ago each mod was last downloaded or updated locally (`< 24h` in hours, `>= 24h` in days) to the left of the provider icon
+  - Added `Sort by -> Last Updated` to sort mods by local download/update time
+- **Unified `⋯` Mod Options Menu**
+  - Consolidated Load Priority, View Details, Notes, and Add Missing Dependencies into a single three-dot (`⋯`) button per mod row
+  - Highlights the button and dots in orange when enabled mods have missing dependencies
+  - Supports **Ignore / Unignore** per specific missing dependency in each profile (useful when one mod intentionally replaces another, such as Unified UI replacing Mod Hub)
+- **Updated Branding & Release Checks**
+  - Recolored the rock app/window icon and header banner to red (`mint-notag-plus`) and pointed release update checks and About links to `LeetPtato/drg-mint-notag-plus`
+
+## Inherited Features from `mint-notag`
+
+All features from `Strappazzon/drg-mint-notag` over [upstream `trumank/mint`](https://github.com/trumank/mint/tree/940e7aaf960dc4280fc0442a6c7f87afec440c0c) are included:
 
 - Omitted the `[MODDED]` prefix from the public server name
-- Load priority
-  - In case of asset conflict, mods with higher priority take precedence
-- Changed app title to `mint-notag` from `mint`
-- Confirmation dialog when deleting a mod or profile
-- Sorting options for mods
-- Search bar always visible
-- Time since last action
-- Detailed mod info view
-  - Click the info button beside the mod name to see the its description, changelog and download the latest pak
-- Note taking feature
-  - Click the note button beside the mod name to add a comment
-  - An excerpt of the note will be shown next to the mod name
-- App [icon](../assets/icon.ico) in the title bar, taskbar and Windows executable
-- Bigger window size
-- Centered main window at launch
-- Shorter [Approval labels](https://mod.io/g/drg/r/mod-guidelines-and-status-categories#heading-3)
-- <kbd>CTRL</kbd> + <kbd>Q</kbd> keyboard shortcut to quit the program
-- Support for mod.io new URL format
-- Support for mod.io new Personal Access Tokens
-- pak bundle compression
-- Removed self-update functionality
-- Renamed config and cache directories from `drg-mod-integration` to `mint`
-  - Will default to legacy directories if they exist
+- Load priority for resolving asset conflicts (higher priority takes precedence)
+- Note-taking feature with an excerpt shown next to each mod name
+- Detailed mod info view (description, changelog, and latest `.pak` download)
+- Confirmation dialogs before deleting a mod or profile
+- Mod sorting options and an always-visible search bar
+- Shorter [Approval labels](https://mod.io/g/drg/r/mod-guidelines-and-status-categories#heading-3) and time since last action indicator
+- App [icon](../assets/icon.ico) in the title bar, taskbar, and Windows executable
+- Larger, centered main window at launch and <kbd>Ctrl</kbd> + <kbd>Q</kbd> quit shortcut
+- Support for new mod.io URL formats and OAuth 2.0 Personal Access Tokens
+- Compressed `.pak` mod bundle generation
+- Uses `mint` config and cache directories (falling back to legacy `drg-mod-integration` directories if present)
 
-Known issues:
+## User Guide
 
-- Oodle compression is not available on Linux (upstream)
-
-For more information on mint usage see the [official User Guide](https://jieyouxu.github.io/drg-modding-docs/mint/getting-started.html).
+For general mint usage instructions, see the [official User Guide](https://jieyouxu.github.io/drg-modding-docs/mint/getting-started.html).
 
 ## Preview
 
 ![mint-notag GUI](../assets/screenshot.jpg)
 
+*Note: Screenshot shows the base `mint-notag` interface prior to the `mint-notag-plus` toolbar filter, `⋯` options button, local timestamp, and update indicator additions.*
+
 ## Download
 
-The latest release is available on the [Releases page](https://github.com/Strappazzon/drg-mint-notag/releases/latest).
+The latest release is available on the [Releases page](https://github.com/LeetPtato/drg-mint-notag-plus/releases/latest).
 
 ### Compatibility
 
-This fork is tested on Windows 11 and the Steam version of the game, but it *should* work on the Microsoft Store version of DRG as well.
+Tested on Windows 11 with the Steam version of Deep Rock Galactic; it *should* also work with the Microsoft Store version.
 
 Running on macOS is *not* supported.
 
@@ -76,15 +90,13 @@ env -u WAYLAND_DISPLAY ./mint
 
 ## Contributing
 
-If you are interested in contributing directly to this repository, please see:
+Feel free to open an issue or pull request on GitHub. See [BUILDING.md](../BUILDING.md) for instructions on building from source.
 
-- [Contribution Guidelines](./CONTRIBUTING.md)
-- [Code of Conduct](https://github.com/Strappazzon/.github/blob/-/CODE_OF_CONDUCT.md)
+## Licensing & Credits
 
-## Licensing
+This project is open source under the terms of the [MIT License](../LICENSE.txt).
 
-The code is open source under the terms of the [MIT License](../LICENSE.txt).
-
-App icon "Rock" from [Icons8](https://icons8.com/icon/6zZTdWRZoWil/rock).
+- Built upon [trumank/mint](https://github.com/trumank/mint) and [Strappazzon/drg-mint-notag](https://github.com/Strappazzon/drg-mint-notag)
+- App icon "Rock" from [Icons8](https://icons8.com/icon/6zZTdWRZoWil/rock)
 
 By contributing to this repository, you agree that the content you contribute may be provided under the terms of the [MIT License](../LICENSE.txt).

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -40,6 +40,7 @@ impl ModProvider for FileProvider {
         spec: &ModSpecification,
         _update: bool,
         _cache: ProviderCache,
+        blob_cache: &BlobCache,
     ) -> Result<ModResponse> {
         let path = Path::new(&spec.url);
         let name = path
@@ -61,6 +62,7 @@ impl ModProvider for FileProvider {
             suggested_dependencies: vec![],
             modio_tags: None,
             modio_id: None,
+            last_updated: blob_cache.get_path_mtime(path),
         }))
     }
 
@@ -82,15 +84,24 @@ impl ModProvider for FileProvider {
         Ok(PathBuf::from(&res.url))
     }
 
-    async fn update_cache(&self, _cache: ProviderCache) -> Result<()> {
-        Ok(())
+    async fn update_cache(
+        &self,
+        _cache: ProviderCache,
+        _blob_cache: &BlobCache,
+    ) -> Result<HashSet<u32>> {
+        Ok(HashSet::new())
     }
 
     async fn check(&self) -> Result<()> {
         Ok(())
     }
 
-    fn get_mod_info(&self, spec: &ModSpecification, _cache: ProviderCache) -> Option<ModInfo> {
+    fn get_mod_info(
+        &self,
+        spec: &ModSpecification,
+        _cache: ProviderCache,
+        blob_cache: &BlobCache,
+    ) -> Option<ModInfo> {
         let path = Path::new(&spec.url);
         let name = path
             .file_name()
@@ -111,6 +122,7 @@ impl ModProvider for FileProvider {
             suggested_dependencies: vec![],
             modio_tags: None,
             modio_id: None,
+            last_updated: blob_cache.get_path_mtime(path),
         })
     }
 

@@ -1,7 +1,7 @@
 pub mod config;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Deref, DerefMut},
     path::PathBuf,
     sync::Arc,
@@ -59,6 +59,10 @@ pub struct ModProfile {
     #[obake(cfg("0.1.0"))]
     #[obake(cfg("0.2.0"))]
     pub mods: Vec<ModOrGroup>,
+
+    #[obake(cfg("0.2.0"))]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ignored_dependencies: BTreeSet<ModSpecification>,
 }
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
@@ -79,6 +83,7 @@ impl From<ModProfile!["0.1.0"]> for ModProfile!["0.2.0"] {
     fn from(legacy: ModProfile!["0.1.0"]) -> Self {
         Self {
             mods: legacy.mods,
+            ignored_dependencies: BTreeSet::new(),
         }
     }
 }
@@ -691,6 +696,8 @@ fn read_mod_notes_or_default(
 
 #[cfg(test)]
 mod mod_data_tests {
+    use std::collections::BTreeSet;
+
     use super::{
         ModConfig, ModData_v0_2_0 as ModData, ModGroup, ModOrGroup, ModProfile_v0_2_0 as ModProfile,
     };
@@ -731,6 +738,7 @@ mod mod_data_tests {
                             enabled: false,
                         },
                     ],
+                    ignored_dependencies: BTreeSet::new(),
                 },
             )]
             .into(),
@@ -785,6 +793,7 @@ mod mod_data_tests {
                             enabled: true,
                         },
                     ],
+                    ignored_dependencies: BTreeSet::new(),
                 },
             )]
             .into(),
@@ -839,6 +848,7 @@ mod mod_data_tests {
                             enabled: true,
                         },
                     ],
+                    ignored_dependencies: BTreeSet::new(),
                 },
             )]
             .into(),
@@ -853,5 +863,20 @@ mod mod_data_tests {
 
         let any_required = mod_data.any_mod("default", |mc, _| mc.required);
         assert!(any_required);
+    }
+
+    #[test]
+    fn test_mod_profile_ignored_dependencies_serde_compat() {
+        let json_without_field = r#"{"mods":[]}"#;
+        let parsed: ModProfile = serde_json::from_str(json_without_field).unwrap();
+        assert!(parsed.ignored_dependencies.is_empty());
+
+        let mut profile = ModProfile::default();
+        let dep = ModSpecification::new("https://mod.io/g/drg/m/mod-hub#1".to_string());
+        profile.ignored_dependencies.insert(dep.clone());
+
+        let serialized = serde_json::to_string(&profile).unwrap();
+        let roundtrip: ModProfile = serde_json::from_str(&serialized).unwrap();
+        assert!(roundtrip.ignored_dependencies.contains(&dep));
     }
 }

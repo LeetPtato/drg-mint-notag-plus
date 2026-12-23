@@ -4,6 +4,23 @@
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- Toolbar `Filter` dropdown (fixed width) to include (`+`) or exclude (`-`) mods by mod.io tag (`Verified`, `Approved`, `Sandbox`, `RequiredByAll`, `Optional`, `QoL`, `Gameplay`, `Audio`, `Visual`, `Framework`) with `All` / `Any` include matching and quick reset (`Clear` or right-click)
+- Per-profile **Ignore / Unignore** controls for individual missing dependencies inside each mod's `...` menu (for replacement mods like Unified UI replacing Mod Hub)
+- Permanent local last-updated timestamp column (`< 24h` shown in hours, `>= 24h` shown in days) to the left of the provider icon, plus `Last Updated` sorting option
+- Pending mod update detection after `Update cache` with a green upward arrow indicator beside affected mods
+- `Update mods (#)` action button and confirmation dialog listing clickable links to all enabled mods being updated
+
+### Changed
+
+- Merged Load Priority, View Details, Notes, and missing-dependency actions into a unified three-dot (`...`) mod options button that turns orange when enabled mods have non-ignored missing dependencies
+- Recolored the rock application icon and About banner to red (`mint-notag-plus`) and updated in-app references, About links, and GitHub release checks to `LeetPtato/drg-mint-notag-plus` (while keeping `mint` config/cache directories for compatibility)
+
+### Fixed
+
+- Fixed a crash when fetching the Oodle decompression library on first run, with non-panicking error reporting and Linux/macOS support
+
 ## [0.3.4] - 2026-08-10
 
 - Removed self-update functionality
@@ -137,7 +154,7 @@ Upstream mint and other forks will **no longer be compatible with mint-notag con
 - Fix including same asset paths with different casings causing Unreal Engine to load neither ([#29](https://github.com/trumank/drg-mod-integration/issues/29))
 
 <!-- next-url -->
-[Unreleased]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.4...LeetPtato:drg-mint-notag-plus:master
 [0.3.4]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.1...v0.3.2

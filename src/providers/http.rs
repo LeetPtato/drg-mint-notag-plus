@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -68,13 +71,27 @@ fn re_mod() -> &'static regex::Regex {
 
 const HTTP_PROVIDER_ID: &str = "http";
 
+fn get_local_last_updated(
+    url: &str,
+    cache: &ProviderCache,
+    blob_cache: &BlobCache,
+) -> Option<u64> {
+    cache
+        .read()
+        .unwrap()
+        .get::<HttpProviderCache>(HTTP_PROVIDER_ID)
+        .and_then(|c| c.url_blobs.get(url))
+        .and_then(|blob| blob_cache.get_blob_mtime(blob))
+}
+
 #[async_trait::async_trait]
 impl ModProvider for HttpProvider {
     async fn resolve_mod(
         &self,
         spec: &ModSpecification,
         _update: bool,
-        _cache: ProviderCache,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
     ) -> Result<ModResponse> {
         let url = url::Url::parse(&spec.url)?;
         let name = url
@@ -92,6 +109,7 @@ impl ModProvider for HttpProvider {
             suggested_dependencies: vec![],
             modio_tags: None,
             modio_id: None,
+            last_updated: get_local_last_updated(&spec.url, &cache, blob_cache),
         }))
     }
 
@@ -159,12 +177,13 @@ impl ModProvider for HttpProvider {
 
                 let blob = blob_cache.write(&cursor.into_inner())?;
                 let path = blob_cache.get_path(&blob).unwrap();
-                cache
-                    .write()
-                    .unwrap()
-                    .get_mut::<HttpProviderCache>(HTTP_PROVIDER_ID)
-                    .url_blobs
-                    .insert(url.to_owned(), blob);
+                {
+                    let mut lock = cache.write().unwrap();
+                    lock.get_mut::<HttpProviderCache>(HTTP_PROVIDER_ID)
+                        .url_blobs
+                        .insert(url.to_owned(), blob);
+                    lock.save()?;
+                }
 
                 if let Some(tx) = tx {
                     tx.send(FetchProgress::Complete {
@@ -178,14 +197,23 @@ impl ModProvider for HttpProvider {
         )
     }
 
-    async fn update_cache(&self, _cache: ProviderCache) -> Result<()> {
-        Ok(())
+    async fn update_cache(
+        &self,
+        _cache: ProviderCache,
+        _blob_cache: &BlobCache,
+    ) -> Result<HashSet<u32>> {
+        Ok(HashSet::new())
     }
 
     async fn check(&self) -> Result<()> {
         Ok(())
     }
-    fn get_mod_info(&self, spec: &ModSpecification, _cache: ProviderCache) -> Option<ModInfo> {
+    fn get_mod_info(
+        &self,
+        spec: &ModSpecification,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+    ) -> Option<ModInfo> {
         let url = url::Url::parse(&spec.url).ok()?;
         let name = url
             .path_segments()
@@ -202,6 +230,7 @@ impl ModProvider for HttpProvider {
             suggested_dependencies: vec![],
             modio_tags: None,
             modio_id: None,
+            last_updated: get_local_last_updated(&spec.url, &cache, blob_cache),
         })
     }
 

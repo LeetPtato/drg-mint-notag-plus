@@ -4,6 +4,8 @@ pub mod error;
 pub mod gui;
 pub mod integrate;
 pub mod mod_lints;
+#[cfg(feature = "oodle")]
+pub mod oodle;
 pub mod providers;
 pub mod state;
 
@@ -71,9 +73,16 @@ impl Dirs {
     }
 }
 
+pub fn pak_builder() -> repak::PakBuilder {
+    let builder = repak::PakBuilder::new();
+    #[cfg(feature = "oodle")]
+    let builder = builder.oodle(crate::oodle::decompress);
+    builder
+}
+
 pub fn is_drg_pak<P: AsRef<Path>>(path: P) -> Result<()> {
     let mut reader = std::io::BufReader::new(fs::File::open(path.as_ref())?);
-    let pak = repak::PakBuilder::new().reader(&mut reader)?;
+    let pak = crate::pak_builder().reader(&mut reader)?;
     pak.get("FSD/FSD.uproject", &mut reader)?;
     Ok(())
 }

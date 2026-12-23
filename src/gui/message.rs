@@ -231,7 +231,15 @@ impl Integrate {
                                 Some(mod_ctxt) => error!("`repak` error encountered during integration while working with mod `{:?}`\n{:#?}", mod_ctxt, e),
                                 None => error!("`repak` error encountered during integration: {:#?}", e),
                             };
-                        app.last_action = Some(LastAction::failure(e.to_string()));
+                        #[cfg(feature = "oodle")]
+                        let msg = if matches!(e, repak::Error::OodleFailed) {
+                            crate::oodle::last_error().unwrap_or_else(|| e.to_string())
+                        } else {
+                            e.to_string()
+                        };
+                        #[cfg(not(feature = "oodle"))]
+                        let msg = e.to_string();
+                        app.last_action = Some(LastAction::failure(msg));
                     }
                     IntegrationErrKind::UnrealAsset(e) => {
                         match mod_ctxt {
@@ -242,6 +250,9 @@ impl Integrate {
                     }
                 },
             }
+            app.state
+                .store
+                .retain_pending_updates(&mut app.pending_update_mods);
             app.integrate_rid = None;
         }
     }
@@ -267,19 +278,21 @@ impl FetchModProgress {
 #[derive(Debug)]
 pub struct UpdateCache {
     rid: RequestID,
-    result: Result<()>,
+    result: Result<HashSet<u32>>,
 }
 
 impl UpdateCache {
-    pub fn send(app: &mut App) {
+    pub fn send(app: &mut App, ctx: &egui::Context) {
         let rid = app.request_counter.next();
         let tx = app.tx.clone();
         let store = app.state.store.clone();
+        let ctx = ctx.clone();
         let handle = tokio::spawn(async move {
             let res = store.update_cache().await;
             tx.send(Message::UpdateCache(UpdateCache { rid, result: res }))
                 .await
                 .unwrap();
+            ctx.request_repaint();
         });
         app.last_action = None;
         app.update_rid = Some(MessageHandle {
@@ -292,11 +305,16 @@ impl UpdateCache {
     fn receive(self, app: &mut App) {
         if Some(self.rid) == app.update_rid.as_ref().map(|r| r.rid) {
             match self.result {
-                Ok(()) => {
+                Ok(pending_updates) => {
                     info!("cache update complete");
-                    app.last_action = Some(LastAction::success(
-                        "Cache updated".to_string(),
-                    ));
+                    app.pending_update_mods = pending_updates;
+                    let count = app.count_active_profile_pending_updates();
+                    let msg = match count {
+                        0 => "Cache updated (no pending updates)".to_string(),
+                        1 => "Cache updated (1 pending update)".to_string(),
+                        _ => format!("Cache updated ({count} pending updates)"),
+                    };
+                    app.last_action = Some(LastAction::success(msg));
                 }
                 Err(e) => match e.downcast::<IntegrationError>() {
                     // TODO make provider initializing more generic
@@ -330,9 +348,9 @@ impl CheckUpdates {
 
         async fn req() -> Result<GitHubRelease> {
             Ok(reqwest::Client::builder()
-                .user_agent("Strappazzon/drg-mint-notag")
+                .user_agent("LeetPtato/drg-mint-notag-plus")
                 .build()?
-                .get("https://api.github.com/repos/Strappazzon/drg-mint-notag/releases/latest")
+                .get("https://api.github.com/repos/LeetPtato/drg-mint-notag-plus/releases/latest")
                 .send()
                 .await?
                 .json::<GitHubRelease>()
@@ -517,6 +535,9 @@ impl LintMods {
                     }
                 },
             }
+            app.state
+                .store
+                .retain_pending_updates(&mut app.pending_update_mods);
             app.integrate_rid = None;
         }
     }
