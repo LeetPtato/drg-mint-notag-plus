@@ -61,12 +61,6 @@ All features from `Strappazzon/drg-mint-notag` over [upstream `trumank/mint`](ht
 
 For general mint usage instructions, see the [official User Guide](https://jieyouxu.github.io/drg-modding-docs/mint/getting-started.html).
 
-## Preview
-
-![mint-notag GUI](../assets/screenshot.jpg)
-
-*Note: Screenshot shows the base `mint-notag` interface prior to the `mint-notag-plus` toolbar filter, `⋯` options button, local timestamp, and update indicator additions.*
-
 ## Download
 
 The latest release is available on the [Releases page](https://github.com/LeetPtato/drg-mint-notag-plus/releases/latest).
