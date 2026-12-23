@@ -136,7 +136,7 @@ pub async fn resolve_unordered_and_integrate<P: AsRef<Path>>(
     info!("fetching mods...");
     let paths = state
         .store
-        .fetch_mods(&urls, update, None)
+        .fetch_mods_ordered(&urls, update, None)
         .await
         .map_err(|e| IntegrationErr {
             mod_ctxt: None,
@@ -193,7 +193,7 @@ pub async fn resolve_ordered(
 ) -> Result<Vec<PathBuf>> {
     let urls = resolve_into_urls(state, mod_specs).await?;
     let urls = urls.iter().collect::<Vec<_>>();
-    state.store.fetch_mods(&urls, false, None).await
+    state.store.fetch_mods_ordered(&urls, false, None).await
 }
 
 pub async fn resolve_unordered_and_integrate_with_provider_init<P, F>(

@@ -4,6 +4,21 @@
 
 ## [Unreleased] - ReleaseDate
 
+## [1.0.1] - 2026-12-23
+
+### Added
+
+- Added an **Enable MODDED Tag** toggle under `Settings -> App Behavior` (defaults to off) to manually re-enable the `[MODDED]` public lobby name prefix when desired
+
+### Fixed
+
+- Fixed the in-game server browser mod list tooltip showing `"ERROR"` entries when hovering over modded lobbies (backported rebuilt tooltip widgets and native session mod-list reader from `trumank/mint`)
+- Fixed mods occasionally integrating or linting out of Load Priority order when concurrent fetches completed out of order (`4efb24d`), and aligned CLI `profile` and `lint` commands to sort by mod load priority
+- Hardened `mod.io` URL parsing to accept trailing slashes and reject overflowing numeric IDs without panicking
+- Aligned workspace binary version (`1.0.1`) with GitHub release tags so `CheckUpdates` and server-list metadata report the accurate version
+
+## [1.0.0] - 2026-12-23
+
 ### Added
 
 - Toolbar `Filter` dropdown (fixed width) to include (`+`) or exclude (`-`) mods by mod.io tag (`Verified`, `Approved`, `Sandbox`, `RequiredByAll`, `Optional`, `QoL`, `Gameplay`, `Audio`, `Visual`, `Framework`) with `All` / `Any` include matching and quick reset (`Clear` or right-click)

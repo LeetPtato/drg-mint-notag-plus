@@ -166,3 +166,30 @@ impl_collector! {
         pub save_game: SaveGameResolution,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires local Deep Rock Galactic Steam installation"]
+    fn resolve_local_fsd_shipping_exe() {
+        let exe_path = std::path::Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Deep Rock Galactic\FSD\Binaries\Win64\FSD-Win64-Shipping.exe",
+        );
+        let data = std::fs::read(exe_path).expect("failed to read FSD-Win64-Shipping.exe");
+        let image =
+            patternsleuth::image::Image::read::<&std::path::Path>(None, &data, None, false)
+                .expect("failed to parse PE image");
+        let res = image
+            .resolve(HookResolution::resolver())
+            .expect("resolver scan failed");
+        println!("{:#x?}", res);
+        assert!(res.fmemory_free.is_ok(), "fmemory_free failed: {:?}", res.fmemory_free);
+        assert!(res.disable.is_ok(), "disable failed: {:?}", res.disable);
+        assert!(res.core.is_ok(), "core failed: {:?}", res.core);
+        assert!(res.server_mods.is_ok(), "server_mods failed: {:?}", res.server_mods);
+        assert!(res.server_name.is_ok(), "server_name failed: {:?}", res.server_name);
+        assert!(res.save_game.is_ok(), "save_game failed: {:?}", res.save_game);
+    }
+}

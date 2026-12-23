@@ -9,7 +9,7 @@ members = [
 repository = "https://github.com/LeetPtato/drg-mint-notag-plus"
 authors = ["trumank", "jieyouxu", "Strappazzon", "LeetPtato"]
 license = "MIT"
-version = "0.3.4"
+version = "1.0.1"
 edition = "2021"
 
 [workspace.dependencies]

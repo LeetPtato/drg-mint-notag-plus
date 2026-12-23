@@ -22,6 +22,9 @@ It focuses on faster mod-list organization, tag filtering, pending mod update wo
 
 Changes since [`Strappazzon/drg-mint-notag` @ `v0.3.4`](https://github.com/Strappazzon/drg-mint-notag/releases/tag/v0.3.4):
 
+- **In-Game Server Browser Mod List & Optional `[MODDED]` Prefix**
+  - Backported the rebuilt server-browser mod list tooltip widgets and native session mod-list reader from [`trumank/mint`](https://github.com/trumank/mint), fixing `"ERROR"` entries when hovering over modded MINT lobbies in the server browser
+  - Added an **Enable MODDED Tag** switch under `Settings -> App Behavior` (off by default) to manually re-enable the `[MODDED]` server name prefix when hosting with gameplay-changing mods
 - **Tag Include / Exclude Filter (`Filter` menu)**
   - Filter the mod list by including (`+`) or excluding (`-`) mod.io tags (`Verified`, `Approved`, `Sandbox`, `RequiredByAll`, `Optional`, `QoL`, `Gameplay`, `Audio`, `Visual`, `Framework`)
   - Supports matching `All` or `Any` included tags (with excludes always taking precedence)
@@ -44,7 +47,7 @@ Changes since [`Strappazzon/drg-mint-notag` @ `v0.3.4`](https://github.com/Strap
 
 All features from `Strappazzon/drg-mint-notag` over [upstream `trumank/mint`](https://github.com/trumank/mint/tree/940e7aaf960dc4280fc0442a6c7f87afec440c0c) are included:
 
-- Omitted the `[MODDED]` prefix from the public server name
+- Omitted the `[MODDED]` prefix from the public server name by default (can be re-enabled in `Settings -> App Behavior`)
 - Load priority for resolving asset conflicts (higher priority takes precedence)
 - Note-taking feature with an excerpt shown next to each mod name
 - Detailed mod info view (description, changelog, and latest `.pak` download)

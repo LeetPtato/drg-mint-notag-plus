@@ -272,10 +272,12 @@ async fn action_integrate_profile(dirs: Dirs, action: ActionIntegrateProfile) ->
     let game_pak_path = get_pak_path(&state, &action.fsd_pak)?;
     debug!(?game_pak_path);
 
-    let mut mods = Vec::new();
+    let mut mod_configs = Vec::new();
     state.mod_data.for_each_enabled_mod(&action.profile, |mc| {
-        mods.push(mc.spec.clone());
+        mod_configs.push(mc.clone());
     });
+    mod_configs.sort_by_key(|mc| -mc.priority);
+    let mods = mod_configs.into_iter().map(|mc| mc.spec).collect::<Vec<_>>();
 
     resolve_unordered_and_integrate_with_provider_init(
         game_pak_path,
@@ -292,10 +294,12 @@ async fn action_lint(dirs: Dirs, action: ActionLint) -> Result<()> {
     let game_pak_path = get_pak_path(&state, &action.fsd_pak)?;
     debug!(?game_pak_path);
 
-    let mut mods = Vec::new();
+    let mut mod_configs = Vec::new();
     state.mod_data.for_each_mod(&action.profile, |mc| {
-        mods.push(mc.spec.clone());
+        mod_configs.push(mc.clone());
     });
+    mod_configs.sort_by_key(|mc| -mc.priority);
+    let mods = mod_configs.into_iter().map(|mc| mc.spec).collect::<Vec<_>>();
 
     let mod_paths = resolve_ordered_with_provider_init(&mut state, &mods, init_provider).await?;
 

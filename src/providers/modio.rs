@@ -191,23 +191,19 @@ pub(crate) fn is_mod_update_pending(
     cache: &ProviderCache,
     blob_cache: &BlobCache,
 ) -> bool {
-    let Some(captures) = re_mod().captures(url) else {
+    let Ok(parsed) = parse_url(url) else {
         return false;
     };
-    if captures.name("modfile_id").is_some() {
+    if parsed.modfile_id.is_some() {
         return false;
     }
     let lock = cache.read().unwrap();
     let Some(prov) = lock.get::<ModioCache>(MODIO_PROVIDER_ID) else {
         return false;
     };
-    let mod_id = if let Some(mod_id) = captures.name("mod_id") {
-        mod_id.as_str().parse::<u32>().ok()
-    } else if let Some(name_id) = captures.name("name_id") {
-        prov.mod_id_map.get(name_id.as_str()).copied()
-    } else {
-        None
-    };
+    let mod_id = parsed
+        .mod_id
+        .or_else(|| prov.mod_id_map.get(parsed.name_id).copied());
     let Some(mod_id) = mod_id else {
         return false;
     };
@@ -1358,6 +1354,24 @@ mod test {
         ));
         assert!(is_mod_update_pending(
             "https://mod.io/g/drg/m/mod-a",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+        assert!(is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a/",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+        assert!(is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a/#3",
+            &pending,
+            &cache,
+            &blob_cache,
+        ));
+        assert!(!is_mod_update_pending(
+            "https://mod.io/g/drg/m/mod-a#99999999999999999999",
             &pending,
             &cache,
             &blob_cache,

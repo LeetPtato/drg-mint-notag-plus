@@ -454,7 +454,7 @@ async fn integrate_async(
     });
 
     let paths = store
-        .fetch_mods(&urls, update, Some(tx))
+        .fetch_mods_ordered(&urls, update, Some(tx))
         .await
         .map_err(|e| IntegrationErr {
             mod_ctxt: None,
