@@ -519,6 +519,7 @@ impl App {
             self.state.store.clone(),
             mods,
             pak_path,
+            self.state.config.enable_modded_tag,
             self.tx.clone(),
             ctx.clone(),
         ));
@@ -1709,6 +1710,19 @@ impl App {
                         ui.end_row();
 
                         ui.heading("App Behavior");
+                        ui.end_row();
+
+                        ui.label("Enable MODDED Tag:");
+                        ui.horizontal(|ui| {
+                            let config = &mut self.state.config;
+                            if ui
+                                .add(toggle_switch(&mut config.enable_modded_tag))
+                                .changed()
+                            {
+                                config.save().unwrap();
+                            }
+                            ui.small("Reintegrate mods and restart the game to apply.");
+                        });
                         ui.end_row();
 
                         ui.label("Confirm delete:");

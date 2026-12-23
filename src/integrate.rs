@@ -158,6 +158,7 @@ pub enum IntegrationErrKind {
 pub fn integrate<P: AsRef<Path>>(
     path_pak: P,
     mods: Vec<(ModInfo, PathBuf)>,
+    enable_modded_tag: bool,
 ) -> Result<(), IntegrationErr> {
     let installation = DRGInstallation::from_pak_path(&path_pak).map_err(|e| IntegrationErr {
         mod_ctxt: None,
@@ -270,7 +271,9 @@ pub fn integrate<P: AsRef<Path>>(
     }
 
     let pcb_path = "FSD/Content/Game/BP_PlayerControllerBase";
+    let server_list_entry_path = "FSD/Content/UI/Menu_ServerList/ITM_ServerList_Entry";
     let patch_paths = [
+        server_list_entry_path,
         "FSD/Content/Game/BP_GameInstance",
         "FSD/Content/Game/SpaceRig/BP_PlayerController_SpaceRig",
         "FSD/Content/Game/StartMenu/Bp_StartMenu_PlayerController",
@@ -449,7 +452,12 @@ pub fn integrate<P: AsRef<Path>>(
                 mod_ctxt: None,
                 kind: IntegrationErrKind::Generic(e),
             })?;
-        patch(&mut asset).map_err(|e| IntegrationErr {
+        if patch_path == server_list_entry_path {
+            patch_server_list_entry(&mut asset)
+        } else {
+            patch(&mut asset)
+        }
+        .map_err(|e| IntegrationErr {
             mod_ctxt: None,
             kind: IntegrationErrKind::Generic(e),
         })?;
@@ -504,6 +512,28 @@ pub fn integrate<P: AsRef<Path>>(
             new_path,
         )
         .map_err(|e| IntegrationErr {
+            mod_ctxt: None,
+            kind: IntegrationErrKind::Generic(e),
+        })?;
+    }
+
+    macro_rules! rebuilt_widget_file {
+        ($file:literal) => {{
+            let path = concat!("FSD/Content/_AssemblyStorm/ModIntegration/RebuiltAssets/", $file);
+            let data = include_bytes!(concat!(
+                "../assets/integration/FSD/Content/_AssemblyStorm/ModIntegration/RebuiltAssets/",
+                $file
+            ));
+            (path, &data[..])
+        }};
+    }
+    for (path, data) in [
+        rebuilt_widget_file!("ITM_Modding_ToolTip_Entry.uasset"),
+        rebuilt_widget_file!("ITM_Modding_ToolTip_Entry.uexp"),
+        rebuilt_widget_file!("TOOLTIP_ServerEntry_Mods.uasset"),
+        rebuilt_widget_file!("TOOLTIP_ServerEntry_Mods.uexp"),
+    ] {
+        write_file(&mut mod_pak, data, path).map_err(|e| IntegrationErr {
             mod_ctxt: None,
             kind: IntegrationErrKind::Generic(e),
         })?;
@@ -568,6 +598,35 @@ pub fn integrate<P: AsRef<Path>>(
             mod_ctxt: None,
             kind: IntegrationErrKind::Generic(e),
         }
+    })?;
+
+    // Keep the host prefix independent from the list advertised to clients.
+    use crate::providers::ApprovalStatus;
+    let mut listing = mods.iter().map(|(info, _)| {
+        let approval = info.modio_tags.as_ref()
+            .map(|tags| tags.approval_status)
+            .unwrap_or(ApprovalStatus::Sandbox);
+        (std::cmp::Reverse(approval), &info.name)
+    }).collect::<Vec<_>>();
+    listing.sort();
+    let config = mint_lib::server_list::ServerConfig::new(
+        enable_modded_tag,
+        listing.into_iter().map(|(std::cmp::Reverse(status), title)| {
+            let code = match status {
+                ApprovalStatus::Sandbox => 'S',
+                ApprovalStatus::Approved => 'A',
+                ApprovalStatus::Verified => 'V',
+            };
+            (code, title.clone())
+        }),
+    );
+    let data = serde_json::to_vec(&config).map_err(|e| IntegrationErr {
+        mod_ctxt: None,
+        kind: IntegrationErrKind::Generic(e.into()),
+    })?;
+    mod_pak.write_file(mint_lib::server_list::ENTRY, data).map_err(|e| IntegrationErr {
+        mod_ctxt: None,
+        kind: IntegrationErrKind::Repak(e),
     })?;
 
     mod_pak.write_index().map_err(|e| IntegrationErr {
@@ -1155,5 +1214,103 @@ fn patch<C: Seek + Read>(asset: &mut Asset<C>) -> Result<()> {
             .collect();
     }
     inject_tracked_statements(asset, ver, statements);
+    Ok(())
+}
+fn patch_server_list_entry<C: Seek + Read>(asset: &mut Asset<C>) -> Result<()> {
+    let find_function = |name| {
+        asset
+            .imports
+            .iter()
+            .enumerate()
+            .find(|(_, i)| {
+                i.class_package.get_content(|s| s == "/Script/CoreUObject")
+                    && i.class_name.get_content(|s| s == "Function")
+                    && i.object_name.get_content(|s| s == name)
+            })
+            .map(|(pi, _)| PackageIndex::from_import(pi as i32).unwrap())
+    };
+
+    let get_mods_installed = find_function("FSDGetModsInstalled");
+    let fsd_target_platform = find_function("FSDTargetPlatform");
+
+    let ver = AssetVersion::new_from(asset);
+    let mut statements = extract_tracked_statements(asset, ver, &None);
+
+    for (pi, statements) in statements.iter_mut() {
+        let name = &asset
+            .get_export(*pi)
+            .unwrap()
+            .get_base_export()
+            .object_name;
+
+        let swap_platform = name.get_content(|c| ["GetMissionToolTip", "SetSession"].contains(&c));
+
+        for statement in statements {
+            walk(&mut statement.ex, &|ex| {
+                if let KismetExpression::ExCallMath(cm) = ex {
+                    if Some(cm.stack_node) == get_mods_installed && cm.parameters.len() == 2 {
+                        cm.parameters[1] = ExFalse {
+                            token: EExprToken::ExFalse,
+                        }
+                        .into();
+                        info!("patched server list entry");
+                    }
+                    if swap_platform && Some(cm.stack_node) == fsd_target_platform {
+                        *ex = ExByteConst {
+                            token: EExprToken::ExByteConst,
+                            value: 0,
+                        }
+                        .into();
+                    }
+                }
+            });
+        }
+    }
+    inject_tracked_statements(asset, ver, statements);
+
+    {
+        // swap out tooltip with rebuilt version
+        let tooltip = get_import(
+            asset,
+            vec![
+                Import::new(
+                    "/Script/CoreUObject",
+                    "Package",
+                    "/Game/UI/Menu_ServerList/TOOLTIP_ServerEntry_Mods",
+                ),
+                Import::new(
+                    "/Script/UMG",
+                    "WidgetBlueprintGeneratedClass",
+                    "TOOLTIP_ServerEntry_Mods_C",
+                ),
+            ],
+        );
+        let tooltip_cdo = get_import(
+            asset,
+            vec![
+                Import::new(
+                    "/Script/CoreUObject",
+                    "Package",
+                    "/Game/UI/Menu_ServerList/TOOLTIP_ServerEntry_Mods",
+                ),
+                Import::new(
+                    "/Game/UI/Menu_ServerList/TOOLTIP_ServerEntry_Mods",
+                    "TOOLTIP_ServerEntry_Mods_C",
+                    "Default__TOOLTIP_ServerEntry_Mods_C",
+                ),
+            ],
+        );
+        let new_package = asset.add_fname(
+            "/Game/_AssemblyStorm/ModIntegration/RebuiltAssets/TOOLTIP_ServerEntry_Mods",
+        );
+        asset.imports[(-tooltip_cdo.index - 1) as usize].class_package =
+            new_package.clone();
+        let package_index = {
+            let obj = &mut asset.imports[(-tooltip.index - 1) as usize];
+            obj.outer_index
+        };
+        asset.imports[(-package_index.index - 1) as usize].object_name = new_package;
+    }
+
     Ok(())
 }

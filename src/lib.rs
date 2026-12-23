@@ -143,7 +143,11 @@ pub async fn resolve_unordered_and_integrate<P: AsRef<Path>>(
             kind: integrate::IntegrationErrKind::Generic(e),
         })?;
 
-    integrate::integrate(game_path, to_integrate.into_iter().zip(paths).collect())
+    integrate::integrate(
+        game_path,
+        to_integrate.into_iter().zip(paths).collect(),
+        state.config.enable_modded_tag,
+    )
 }
 
 async fn resolve_into_urls<'b>(

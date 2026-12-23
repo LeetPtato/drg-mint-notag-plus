@@ -188,6 +188,7 @@ impl Integrate {
         store: Arc<ModStore>,
         mods: Vec<ModSpecification>,
         fsd_pak: PathBuf,
+        enable_modded_tag: bool,
         tx: Sender<Message>,
         ctx: egui::Context,
     ) -> MessageHandle<HashMap<ModSpecification, SpecFetchProgress>> {
@@ -195,7 +196,16 @@ impl Integrate {
         MessageHandle {
             rid,
             handle: tokio::task::spawn(async move {
-                let res = integrate_async(store, ctx.clone(), mods, fsd_pak, rid, tx.clone()).await;
+                let res = integrate_async(
+                    store,
+                    ctx.clone(),
+                    mods,
+                    fsd_pak,
+                    enable_modded_tag,
+                    rid,
+                    tx.clone(),
+                )
+                .await;
                 tx.send(Message::Integrate(Integrate { rid, result: res }))
                     .await
                     .unwrap();
@@ -398,6 +408,7 @@ async fn integrate_async(
     ctx: egui::Context,
     mod_specs: Vec<ModSpecification>,
     fsd_pak: PathBuf,
+    enable_modded_tag: bool,
     rid: RequestID,
     message_tx: Sender<Message>,
 ) -> Result<(), IntegrationErr> {
@@ -450,8 +461,12 @@ async fn integrate_async(
             kind: IntegrationErrKind::Generic(e),
         })?;
 
-    tokio::task::spawn_blocking(|| {
-        crate::integrate::integrate(fsd_pak, to_integrate.into_iter().zip(paths).collect())
+    tokio::task::spawn_blocking(move || {
+        crate::integrate::integrate(
+            fsd_pak,
+            to_integrate.into_iter().zip(paths).collect(),
+            enable_modded_tag,
+        )
     })
     .await
     .map_err(|e| IntegrationErr {

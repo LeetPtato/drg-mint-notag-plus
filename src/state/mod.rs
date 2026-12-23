@@ -458,6 +458,8 @@ pub struct Config {
     pub confirm_deletion: bool,
     #[serde(default = "default_true")]
     pub show_changelog: bool,
+    #[serde(default)]
+    pub enable_modded_tag: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -538,6 +540,7 @@ impl Default for Config!["0.0.0"] {
             sorting_config: None,
             confirm_deletion: true,
             show_changelog: true,
+            enable_modded_tag: false,
         }
     }
 }
@@ -553,6 +556,7 @@ impl Default for Config!["0.1.0"] {
             sorting_config: None,
             confirm_deletion: true,
             show_changelog: true,
+            enable_modded_tag: false,
         }
     }
 }
@@ -566,6 +570,7 @@ impl From<Config!["0.0.0"]> for Config!["0.1.0"] {
             sorting_config: legacy.sorting_config,
             confirm_deletion: legacy.confirm_deletion,
             show_changelog: legacy.show_changelog,
+            enable_modded_tag: legacy.enable_modded_tag,
         }
     }
 }
@@ -863,6 +868,28 @@ mod mod_data_tests {
 
         let any_required = mod_data.any_mod("default", |mc, _| mc.required);
         assert!(any_required);
+    }
+
+    #[test]
+    fn modded_tag_defaults_off_when_missing() {
+        let json = r#"{"version":"0.1.0","provider_parameters":{}}"#;
+        let config: super::VersionAnnotatedConfig = serde_json::from_str(json).unwrap();
+        assert!(!config.enable_modded_tag);
+    }
+
+    #[test]
+    fn modded_tag_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = super::ConfigWrapper::new(&path, super::VersionAnnotatedConfig::default());
+        assert!(!config.enable_modded_tag);
+        for enabled in [true, false] {
+            config.enable_modded_tag = enabled;
+            config.save().unwrap();
+            let saved: super::VersionAnnotatedConfig =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.enable_modded_tag, enabled);
+        }
     }
 
     #[test]

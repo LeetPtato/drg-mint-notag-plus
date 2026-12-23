@@ -21,7 +21,24 @@ use super::{
 
 static RE_MOD: OnceLock<regex::Regex> = OnceLock::new();
 fn re_mod() -> &'static regex::Regex {
-    RE_MOD.get_or_init(|| regex::Regex::new("^https://mod\\.io/g/drg/m/(?P<name_id>[^/#]+)(?:#(?:(?P<mod_id>\\d+)(?:/(?P<modfile_id>\\d+))?|[a-z]+))?$").unwrap())
+    RE_MOD.get_or_init(|| regex::Regex::new("^https://mod\\.io/g/drg/m/(?P<name_id>[^/#]+)/?(?:#(?:(?P<mod_id>\\d+)(?:/(?P<modfile_id>\\d+))?|[a-z]+))?$").unwrap())
+}
+
+fn parse_url(url: &str) -> Result<ModIoModUrl<'_>> {
+    let captures = re_mod().captures(url).context("invalid mod.io URL")?;
+    let id = |key| captures.name(key).map(|m| m.as_str().parse::<u32>()).transpose();
+    Ok(ModIoModUrl {
+        name_id: captures.name("name_id").context("missing mod name")?.as_str(),
+        mod_id: id("mod_id")?,
+        modfile_id: id("modfile_id")?,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct ModIoModUrl<'n> {
+    name_id: &'n str,
+    mod_id: Option<u32>,
+    modfile_id: Option<u32>,
 }
 
 pub(crate) const MODIO_DRG_ID: u32 = 2475;
@@ -31,7 +48,7 @@ inventory::submit! {
     super::ProviderFactory {
         id: MODIO_PROVIDER_ID,
         new: ModioProvider::<modio::Modio>::new_provider,
-        can_provide: |url| re_mod().is_match(url),
+        can_provide: |url| parse_url(url).is_ok(),
         parameters: &[
             super::ProviderParameter {
                 id: "oauth",
@@ -494,15 +511,10 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         }
 
         let url = &spec.url;
-        let captures = re_mod().captures(url).context("invalid modio URL {url}")?;
+        let parsed = parse_url(url)?;
 
-        if let (Some(mod_id), Some(modfile_id)) =
-            (captures.name("mod_id"), captures.name("modfile_id"))
-        {
-            // both mod ID and modfile ID specified, but not necessarily name
-            let mod_id = mod_id.as_str().parse::<u32>().unwrap();
-            let pinned_modfile_id = modfile_id.as_str().parse::<u32>().ok();
-
+        if let (Some(mod_id), Some(_)) = (parsed.mod_id, parsed.modfile_id) {
+            let pinned_modfile_id = parsed.modfile_id;
             let mod_ =
                 if let Some(mod_) = read_cache(&cache, update, |c| c.mods.get(&mod_id).cloned()) {
                     mod_
@@ -602,10 +614,8 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                 modio_id: Some(mod_id),
                 last_updated,
             }))
-        } else if let Some(mod_id) = captures.name("mod_id") {
+        } else if let Some(mod_id) = parsed.mod_id {
             // only mod ID specified, use latest version (either cached local or remote depending)
-            let mod_id = mod_id.as_str().parse::<u32>().unwrap();
-
             let mod_ = match read_cache(&cache, update, |c| c.mods.get(&mod_id).cloned()) {
                 Some(mod_) => mod_,
                 None => {
@@ -628,7 +638,7 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                 ),
             )))
         } else {
-            let name_id = captures.name("name_id").unwrap().as_str();
+            let name_id = parsed.name_id;
 
             let cached_id = read_cache(&cache, update, |c| c.mod_id_map.get(name_id).cloned());
 
@@ -693,18 +703,14 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         tx: Option<Sender<FetchProgress>>,
     ) -> Result<PathBuf> {
         let url = &res.url;
-        let captures = re_mod()
-            .captures(&res.url)
-            .with_context(|| format!("invalid modio URL {url}"))?;
+        let parsed = parse_url(url)?;
 
-        if let (Some(_name_id), Some(mod_id), Some(modfile_id)) = (
-            captures.name("name_id"),
-            captures.name("mod_id"),
-            captures.name("modfile_id"),
-        ) {
-            let mod_id = mod_id.as_str().parse::<u32>().unwrap();
-            let modfile_id = modfile_id.as_str().parse::<u32>().unwrap();
-
+        if let ModIoModUrl {
+            name_id: _,
+            mod_id: Some(mod_id),
+            modfile_id: Some(modfile_id),
+        } = parsed
+        {
             Ok(
                 if let Some(path) = {
                     let path = cache
@@ -915,24 +921,19 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         blob_cache: &BlobCache,
     ) -> Option<ModInfo> {
         let url = &spec.url;
-        let captures = re_mod().captures(url)?;
+        let parsed = parse_url(url).ok()?;
 
         let cache = cache.read().unwrap();
         let prov = cache.get::<ModioCache>(MODIO_PROVIDER_ID)?;
 
-        let mod_id = if let Some(mod_id) = captures.name("mod_id") {
-            mod_id.as_str().parse::<u32>().ok()
-        } else if let Some(name_id) = captures.name("name_id") {
-            prov.mod_id_map.get(name_id.as_str()).cloned()
+        let mod_id = if let Some(mod_id) = parsed.mod_id {
+            mod_id
         } else {
-            None
-        }?;
-
-        let pinned_modfile_id = captures
-            .name("modfile_id")
-            .and_then(|m| m.as_str().parse::<u32>().ok());
-
+            prov.mod_id_map.get(parsed.name_id).cloned()?
+        };
         let mod_ = prov.mods.get(&mod_id)?;
+        let pinned_modfile_id = parsed.modfile_id;
+        let modfile_id = pinned_modfile_id.or(mod_.latest_modfile);
 
         let deps = prov
             .dependencies
@@ -954,7 +955,9 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                 .iter()
                 .map(|f| format_spec(&mod_.name_id, mod_id, Some(f.id)))
                 .collect(),
-            resolution: ModResolution::resolvable(url.to_owned()),
+            resolution: ModResolution::resolvable(
+                format_spec(&mod_.name_id, mod_id, modfile_id).url,
+            ),
             suggested_require: mod_.tags.contains("RequiredByAll"),
             suggested_dependencies: deps,
             modio_tags: Some(process_modio_tags(&mod_.tags)),
@@ -964,47 +967,36 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
     }
 
     fn is_pinned(&self, spec: &ModSpecification, _cache: ProviderCache) -> bool {
-        let url = &spec.url;
-        let captures = re_mod().captures(url).unwrap();
-
-        captures.name("modfile_id").is_some()
+        parse_url(&spec.url)
+            .ok()
+            .is_some_and(|p| p.modfile_id.is_some())
     }
     fn get_version_name(&self, spec: &ModSpecification, cache: ProviderCache) -> Option<String> {
-        let url = &spec.url;
-        let captures = re_mod().captures(url).unwrap();
+        let parsed = parse_url(&spec.url).ok()?;
 
         let cache = cache.read().unwrap();
         let prov = cache.get::<ModioCache>(MODIO_PROVIDER_ID);
 
-        let mod_id = if let Some(mod_id) = captures.name("mod_id") {
-            mod_id.as_str().parse::<u32>().ok()
-        } else if let Some(name_id) = captures.name("name_id") {
-            prov.and_then(|c| c.mod_id_map.get(name_id.as_str()).cloned())
+        let mod_id = if let Some(mod_id) = parsed.mod_id {
+            mod_id
         } else {
-            None
+            prov.and_then(|c| c.mod_id_map.get(parsed.name_id).cloned())?
         };
 
-        if let Some(mod_id) = mod_id {
-            if let Some(mod_) = prov.and_then(|c| c.mods.get(&mod_id).cloned()) {
-                if let Some(file_id_str) = captures.name("modfile_id") {
-                    let file_id = file_id_str.as_str().parse::<u32>().unwrap();
-                    if let Some(file) = mod_.modfiles.iter().find(|f| f.id == file_id) {
-                        if let Some(version) = &file.version {
-                            Some(format!("{} - {}", file.id, version))
-                        } else {
-                            Some(file_id_str.as_str().to_string())
-                        }
-                    } else {
-                        Some(file_id_str.as_str().to_string())
-                    }
+        let mod_ = prov.and_then(|c| c.mods.get(&mod_id).cloned())?;
+
+        if let Some(file_id) = parsed.modfile_id {
+            if let Some(file) = mod_.modfiles.iter().find(|f| f.id == file_id) {
+                if let Some(version) = &file.version {
+                    Some(format!("{} - {}", file.id, version))
                 } else {
-                    Some("latest".to_string())
+                    Some(file_id.to_string())
                 }
             } else {
-                None
+                Some(file_id.to_string())
             }
         } else {
-            None
+            Some("latest".to_string())
         }
     }
 }
@@ -1053,6 +1045,62 @@ mod test {
     use crate::{providers::VersionAnnotatedCache, state::config::ConfigWrapper};
 
     use super::*;
+
+    #[test]
+    fn test_modio_url() {
+        let valid_mod = ModIoModUrl {
+            name_id: "build-inspector",
+            mod_id: None,
+            modfile_id: None,
+        };
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector").ok(),
+            Some(valid_mod)
+        );
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector/").ok(),
+            Some(valid_mod)
+        );
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector#discussion").ok(),
+            Some(valid_mod)
+        );
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector/#discussion").ok(),
+            Some(valid_mod)
+        );
+
+        let valid_mod = ModIoModUrl {
+            name_id: "build-inspector",
+            mod_id: Some(2101319),
+            modfile_id: None,
+        };
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector#2101319").ok(),
+            Some(valid_mod)
+        );
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector/#2101319").ok(),
+            Some(valid_mod)
+        );
+
+        let valid_mod = ModIoModUrl {
+            name_id: "build-inspector",
+            mod_id: Some(2101319),
+            modfile_id: Some(3169221),
+        };
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector#2101319/3169221").ok(),
+            Some(valid_mod)
+        );
+        assert_eq!(
+            parse_url("https://mod.io/g/drg/m/build-inspector/#2101319/3169221").ok(),
+            Some(valid_mod)
+        );
+
+        assert!(parse_url("https://mod.io/g/drg/m/build-inspector#12345678912456789123456789").is_err());
+        assert!(parse_url("https://mod.io/g/drg/m/build-inspector#1/4294967296").is_err());
+    }
 
     #[tokio::test]
     async fn test_check_pass() {
@@ -1157,6 +1205,11 @@ mod test {
             _ => unreachable!(),
         };
         assert_eq!(resolved_info.last_updated, None);
+        for (suffix, expected) in [("/", 5), ("#3/4", 4)] {
+            let spec = ModSpecification::new(format!("https://mod.io/g/drg/m/test-mod{suffix}"));
+            let cached = modio_provider.get_mod_info(&spec, cache.clone(), &blob_cache).unwrap();
+            assert_eq!(cached.resolution.url, format_spec("test-mod", 3, Some(expected)).url);
+        }
 
         let blob = blob_cache.write(b"dummy").unwrap();
         {
