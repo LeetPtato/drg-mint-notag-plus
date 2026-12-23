@@ -51,6 +51,63 @@ unsafe extern "system" fn init(_: usize) {
     patch().ok();
 }
 
+mod server_list;
+mod ue;
+
+static GLOBALS: std::sync::OnceLock<Globals> = std::sync::OnceLock::new();
+
+pub struct Globals {
+    resolution: hook_resolvers::HookResolution,
+    meta: mint_lib::server_list::ServerConfig,
+}
+
+impl Globals {
+    pub fn gmalloc(&self) -> &ue::FMalloc {
+        unsafe {
+            &**(self.resolution.core.as_ref().unwrap().gmalloc.0 as *const *const ue::FMalloc)
+        }
+    }
+    pub fn fframe_step(&self) -> ue::FnFFrameStep {
+        unsafe { std::mem::transmute(self.resolution.core.as_ref().unwrap().fframe_step.0) }
+    }
+    pub fn fframe_step_explicit_property(&self) -> ue::FnFFrameStepExplicitProperty {
+        unsafe {
+            std::mem::transmute(
+                self.resolution
+                    .core
+                    .as_ref()
+                    .unwrap()
+                    .fframe_step_explicit_property
+                    .0,
+            )
+        }
+    }
+    pub fn fname_to_string(&self) -> ue::FnFNameToString {
+        unsafe { std::mem::transmute(self.resolution.core.as_ref().unwrap().fnametostring.0) }
+    }
+    pub fn fname_ctor_wchar(&self) -> ue::FnFNameCtorWchar {
+        unsafe { std::mem::transmute(self.resolution.core.as_ref().unwrap().fname_ctor_wchar.0) }
+    }
+    pub fn uobject_base_utility_get_path_name(&self) -> ue::FnUObjectBaseUtilityGetPathName {
+        unsafe {
+            std::mem::transmute(
+                self.resolution
+                    .core
+                    .as_ref()
+                    .unwrap()
+                    .uobject_base_utility_get_path_name
+                    .0,
+            )
+        }
+    }
+}
+
+fn globals() -> &'static Globals {
+    GLOBALS
+        .get()
+        .expect("hook globals initialized before binding")
+}
+
 unsafe fn patch() -> Result<()> {
     let pak_path = std::env::current_exe()
         .ok()
@@ -70,24 +127,17 @@ unsafe fn patch() -> Result<()> {
     let resolution = image.resolve(hook_resolvers::HookResolution::resolver())?;
     println!("{:#x?}", resolution);
 
-    if let Ok(fmemory_free) = resolution.fmemory_free {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(&pak_path)?);
+    let meta = mint_lib::server_list::ServerConfig::from_pak(&mut reader).unwrap_or_default();
+    let _ = GLOBALS.set(Globals { resolution, meta });
+    let resolution = &globals().resolution;
+    if let Ok(fmemory_free) = &resolution.fmemory_free {
         Free = Some(std::mem::transmute(fmemory_free.0));
-    }
-
-    if let Ok(server_name) = resolution.server_name {
-        Resize16 = Some(std::mem::transmute(server_name.resize16.0));
-
-        GetServerName
-            .initialize(
-                std::mem::transmute(server_name.get_server_name.0),
-                get_server_name_detour,
-            )?
-            .enable()?;
     }
 
     match installation_type {
         DRGInstallationType::Steam => {
-            if let Ok(address) = resolution.disable {
+            if let Ok(address) = &resolution.disable {
                 patch_mem(
                     (address.0 as *mut u8).add(29),
                     [0xB8, 0x01, 0x00, 0x00, 0x00],
@@ -107,7 +157,7 @@ unsafe fn patch() -> Result<()> {
                     .join("SaveGames"),
             );
 
-            if let Ok(save_game) = resolution.save_game {
+            if let Ok(save_game) = &resolution.save_game {
                 SaveGameToMemory = Some(std::mem::transmute(save_game.save_game_to_memory.0));
                 LoadGameFromMemory = Some(std::mem::transmute(save_game.load_game_from_memory.0));
 
@@ -132,6 +182,9 @@ unsafe fn patch() -> Result<()> {
                     .enable()?;
             }
         }
+    }
+    if resolution.core.is_ok() {
+        server_list::init_hooks()?;
     }
     Ok(())
 }
@@ -205,12 +258,10 @@ impl FString {
 }
 
 type FnFree = unsafe extern "system" fn(*const c_void);
-type FnResize16 = unsafe extern "system" fn(*const c_void, new_max: i32);
 type FnSaveGameToMemory = unsafe extern "system" fn(*const USaveGame, *mut TArray<u8>) -> bool;
 type FnLoadGameFromMemory = unsafe extern "system" fn(*const TArray<u8>) -> *const USaveGame;
 
 static_detour! {
-    static GetServerName: unsafe extern "system" fn(*const c_void, *const c_void) -> *const FString;
     static SaveGameToSlot: unsafe extern "system" fn(*const USaveGame, *const FString, i32) -> bool;
     static LoadGameFromSlot: unsafe extern "system" fn(*const FString, i32) -> *const USaveGame;
     static DoesSaveGameExist: unsafe extern "system" fn(*const FString, i32) -> bool;
@@ -219,7 +270,6 @@ static_detour! {
 #[allow(non_upper_case_globals)]
 static mut Free: Option<FnFree> = None;
 #[allow(non_upper_case_globals)]
-static mut Resize16: Option<FnResize16> = None;
 #[allow(non_upper_case_globals)]
 static mut SaveGameToMemory: Option<FnSaveGameToMemory> = None;
 #[allow(non_upper_case_globals)]
@@ -303,13 +353,5 @@ fn does_save_game_exist_detour(slot_name: *const FString, user_index: i32) -> bo
         } else {
             false
         }
-    }
-}
-
-fn get_server_name_detour(a: *const c_void, b: *const c_void) -> *const FString {
-    unsafe {
-        let name: *mut FString = GetServerName.call(a, b) as *mut _;
-
-        name
     }
 }

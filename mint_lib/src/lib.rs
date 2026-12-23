@@ -1,3 +1,5 @@
+pub mod server_list;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};

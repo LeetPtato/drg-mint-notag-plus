@@ -2351,11 +2351,14 @@ name = "hook"
 version = "0.3.4"
 dependencies = [
  "anyhow",
+ "bitflags 2.4.1",
  "hook_resolvers",
  "mint_lib",
  "patternsleuth",
  "retour",
  "serde",
+ "serde_json",
+ "widestring",
  "windows 0.52.0",
 ]
 
@@ -2964,6 +2967,8 @@ version = "0.3.4"
 dependencies = [
  "anyhow",
  "repak",
+ "serde",
+ "serde_json",
  "steamlocate",
 ]
 
