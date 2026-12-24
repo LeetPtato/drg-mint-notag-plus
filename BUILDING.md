@@ -1,6 +1,6 @@
-# Building mint-notag
+# Building mint-notag-plus
 
-This guide should assist you in compiling and running mint-notag on both Windows and Linux.
+This guide should assist you in compiling and running mint-notag-plus on both Windows and Linux.
 
 ## Requirements
 
@@ -70,9 +70,16 @@ After setting up all the requirements:
   rustup default nightly-2023-08-18
   ```
 
+- Add the Windows GNU cross-compilation target (required on Linux to build the embedded `hook.dll` artifact):
+
+  ```sh
+  rustup target add x86_64-pc-windows-gnu
+  ```
+
 ## Compiling
 
-- Run `cargo build` to compile a development build
+- Run `cargo build --locked` to compile a development build
   - The output will be inside `target/debug`
-- Run `cargo build --release` to compile a production build
+- Run `cargo build --release --locked` to compile a production build
   - The output will be inside `target/release`
+- Run `cargo test --ignore-rust-version --workspace --locked` (or `cargo clippy --ignore-rust-version --workspace --all-targets --locked`) to run tests and lints with the pinned toolchain

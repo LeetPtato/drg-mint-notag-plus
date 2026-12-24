@@ -4,6 +4,16 @@
 
 ## [Unreleased] - ReleaseDate
 
+## [1.0.2] - 2026-12-24
+
+### Fixed
+
+- Fixed the in-app **Update Available** modal clipping off the top and bottom of the window on longer release notes by adding a viewport-bounded vertical scroll area, pinned `Download` / `Close` footer, title-bar close (`✕`) button, and `Escape` key dismissal
+
+### Documentation
+
+- Updated `README.md`, `BUILDING.md`, and `CHANGELOG.md` compare links for `mint-notag-plus`
+
 ## [1.0.1] - 2026-12-23
 
 ### Added
@@ -169,7 +179,10 @@ Upstream mint and other forks will **no longer be compatible with mint-notag con
 - Fix including same asset paths with different casings causing Unreal Engine to load neither ([#29](https://github.com/trumank/drg-mod-integration/issues/29))
 
 <!-- next-url -->
-[Unreleased]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.4...LeetPtato:drg-mint-notag-plus:master
+[Unreleased]: https://github.com/LeetPtato/drg-mint-notag-plus/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/LeetPtato/drg-mint-notag-plus/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/LeetPtato/drg-mint-notag-plus/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/LeetPtato/drg-mint-notag-plus/compare/aa00e4e...v1.0.0
 [0.3.4]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Strappazzon/drg-mint-notag/compare/v0.3.1...v0.3.2

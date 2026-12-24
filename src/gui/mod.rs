@@ -1485,43 +1485,17 @@ impl App {
             return;
         }
 
-        if let (Some(update), Some(_)) =
-            (self.available_update.as_ref(), self.show_update_time)
-        {
-            egui::Area::new("available-update-overlay".into())
-                .movable(false)
-                .fixed_pos(Pos2::ZERO)
-                .order(egui::Order::Background)
-                .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 127))
-                        .show(ui, |ui| {
-                            ui.allocate_space(ui.available_size());
-                        })
-                });
-            egui::Window::new(format!("Update Available: {}", update.tag_name))
-                .collapsible(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    CommonMarkViewer::new("available-update")
-                        .max_image_width(Some(512))
-                        .show(ui, &mut self.update_cmark_cache, &update.body);
-                    ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.show_update_time = None;
-                        }
-                        if ui.button("Download").clicked() {
-                            ui.ctx().output_mut(|o| {
-                                o.open_url = Some(egui::output::OpenUrl {
-                                    url: update.html_url.clone(),
-                                    new_tab: true,
-                                });
-                            });
-                            self.show_update_time = None;
-                        }
-                    });
-                });
+        if let (Some(update), Some(_)) = (self.available_update.as_ref(), self.show_update_time) {
+            let (dismiss, _) = render_update_modal(
+                ctx,
+                &update.tag_name,
+                &update.body,
+                &update.html_url,
+                &mut self.update_cmark_cache,
+            );
+            if dismiss {
+                self.show_update_time = None;
+            }
         }
     }
 
@@ -3640,6 +3614,75 @@ fn paint_pending_update_icon(ui: &mut Ui, mod_enabled: bool) {
     response.on_hover_text(hover);
 }
 
+fn render_update_modal(
+    ctx: &egui::Context,
+    tag_name: &str,
+    body: &str,
+    html_url: &str,
+    cmark_cache: &mut CommonMarkCache,
+) -> (bool, Option<egui::Rect>) {
+    egui::Area::new("available-update-overlay".into())
+        .movable(false)
+        .fixed_pos(Pos2::ZERO)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 127))
+                .show(ui, |ui| {
+                    ui.allocate_space(ui.available_size());
+                })
+        });
+
+    let screen_rect = ctx.screen_rect();
+    let max_window_width = (screen_rect.width() - 64.0).clamp(240.0, 620.0);
+    let max_window_height = (screen_rect.height() - 40.0).max(96.0);
+    let max_scroll_height = (screen_rect.height() - 140.0).max(32.0);
+
+    let mut open = true;
+    let mut dismiss = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let window_resp = egui::Window::new(format!("Update Available: {tag_name}"))
+        .open(&mut open)
+        .collapsible(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .resizable(false)
+        .default_width(max_window_width)
+        .max_size([max_window_width, max_window_height])
+        .show(ctx, |ui| {
+            ui.set_max_width(max_window_width);
+            egui::ScrollArea::vertical()
+                .id_source("available-update-scroll")
+                .max_height(max_scroll_height)
+                .show(ui, |ui| {
+                    let inner_width = (ui.available_width() - 14.0).max(120.0);
+                    ui.set_max_width(inner_width);
+                    CommonMarkViewer::new("available-update")
+                        .max_image_width(Some(inner_width as usize))
+                        .show(ui, cmark_cache, body);
+                });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
+                if ui.button("Close").clicked() {
+                    dismiss = true;
+                }
+                if ui.button("Download").clicked() {
+                    ui.ctx().output_mut(|o| {
+                        o.open_url = Some(egui::output::OpenUrl {
+                            url: html_url.to_owned(),
+                            new_tab: true,
+                        });
+                    });
+                    dismiss = true;
+                }
+            });
+        });
+
+    let rect = window_resp.map(|r| r.response.rect);
+    (!open || dismiss, rect)
+}
+
 /// A custom popup which does not automatically close when clicked.
 fn custom_popup_above_or_below_widget<R>(
     ui: &Ui,
@@ -3927,5 +3970,51 @@ mod tests {
         assert_eq!(TagFilterState::Off.cycle(), TagFilterState::Include);
         assert_eq!(TagFilterState::Include.cycle(), TagFilterState::Exclude);
         assert_eq!(TagFilterState::Exclude.cycle(), TagFilterState::Off);
+    }
+
+    #[test]
+    fn test_update_modal_fits_within_viewport() {
+        let mut body = String::from("## What's New in `v1.0.1`\n\n### Added\n");
+        for i in 1..=25 {
+            body.push_str(&format!(
+                "- **Feature {i}**: Longer release note line explaining behavior and details for testing scrollable update modal layout.\n"
+            ));
+        }
+        body.push_str("\n### Fixed\n");
+        for i in 1..=20 {
+            body.push_str(&format!(
+                "- **Fix {i}**: Another detailed bullet describing a bug fix with `inline_code` and a [link](https://github.com/LeetPtato/drg-mint-notag-plus).\n"
+            ));
+        }
+
+        for size in [[900.0, 600.0], [630.0, 320.0], [630.0, 180.0]] {
+            let ctx = egui::Context::default();
+            let mut cache = CommonMarkCache::default();
+            for frame in 0..3 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::from(size))),
+                    ..Default::default()
+                };
+                let mut modal_rect = None;
+                let _ = ctx.run(raw_input, |ctx| {
+                    let (_, rect) = render_update_modal(
+                        ctx,
+                        "v1.0.1",
+                        &body,
+                        "https://github.com/LeetPtato/drg-mint-notag-plus/releases/tag/v1.0.1",
+                        &mut cache,
+                    );
+                    modal_rect = rect;
+                });
+                let rect = modal_rect.expect("window rect");
+                assert!(
+                    rect.left() >= 0.0
+                        && rect.right() <= size[0]
+                        && rect.top() >= 0.0
+                        && rect.bottom() <= size[1],
+                    "modal rect {rect:?} exceeded viewport {size:?} on frame {frame}"
+                );
+            }
+        }
     }
 }

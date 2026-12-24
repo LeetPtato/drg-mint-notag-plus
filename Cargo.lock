@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "hook"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bitflags 2.4.1",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "hook_resolvers"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "patternsleuth",
  "serde",
@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "mint"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "ansi_term",
  "anyhow",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "mint_lib"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "repak",

@@ -16,7 +16,7 @@
 
 `drg-mint-notag-plus` (`mint-notag-plus`) is a fork of [trumank/mint](https://github.com/trumank/mint), building upon the changes from [Strappazzon/drg-mint-notag](https://github.com/Strappazzon/drg-mint-notag) (`v0.3.4`) with additional quality-of-life enhancements.
 
-It focuses on faster mod-list organization, tag filtering, pending mod update workflows, and local update timestamps while remaining drop-in compatible with existing `mint-notag` profiles and configuration (using the same `mint` config and cache directories).
+It focuses on faster mod-list organization, tag filtering, pending mod update workflows, local update timestamps, fixed in-game server-browser mod lists, and optional `[MODDED]` lobby tagging while remaining drop-in compatible with existing `mint-notag` profiles and configuration (using the same `mint` config and cache directories).
 
 ## What's New in `mint-notag-plus`
 
@@ -40,6 +40,10 @@ Changes since [`Strappazzon/drg-mint-notag` @ `v0.3.4`](https://github.com/Strap
   - Consolidated Load Priority, View Details, Notes, and Add Missing Dependencies into a single three-dot (`⋯`) button per mod row
   - Highlights the button and dots in orange when enabled mods have missing dependencies
   - Supports **Ignore / Unignore** per specific missing dependency in each profile (useful when one mod intentionally replaces another, such as Unified UI replacing Mod Hub)
+- **Integration & UI Fixes**
+  - Preserves Load Priority ordering during concurrent mod fetches and linting (backported `4efb24d`, with matching priority sorting in CLI `profile` and `lint` commands)
+  - Hardened `mod.io` URL parsing to accept trailing slashes and reject overflowing numeric IDs without panicking
+  - Scrollable, viewport-bounded in-app **Update Available** release-notes dialog with pinned `Download` / `Close` controls
 - **Updated Branding & Release Checks**
   - Recolored the rock app/window icon and header banner to red (`mint-notag-plus`) and pointed release update checks and About links to `LeetPtato/drg-mint-notag-plus`
 
