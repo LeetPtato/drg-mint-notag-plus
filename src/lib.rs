@@ -3,6 +3,8 @@
 pub mod error;
 pub mod gui;
 pub mod integrate;
+mod local_library;
+mod rogue_core;
 pub mod mod_lints;
 #[cfg(feature = "oodle")]
 pub mod oodle;
@@ -270,9 +272,12 @@ pub(crate) fn get_pak_from_data(mut data: Box<dyn ReadSeek>) -> Result<Box<dyn R
                 let mut file = archive.by_index(i)?;
                 match file.enclosed_name() {
                     Some(p) => {
-                        if file.is_file() && p.extension().filter(|e| e == &"pak").is_some() {
+                        if file.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pak")) {
+                            const LIMIT: u64 = 1024 * 1024 * 1024;
+                            anyhow::ensure!(file.size() <= LIMIT, "DRG ZIP entry exceeds 1 GiB");
                             let mut buf = vec![];
-                            file.read_to_end(&mut buf)?;
+                            file.by_ref().take(LIMIT + 1).read_to_end(&mut buf)?;
+                            anyhow::ensure!(buf.len() as u64 <= LIMIT, "DRG ZIP entry exceeds 1 GiB");
                             Ok(Some(Box::new(Cursor::new(buf))))
                         } else {
                             Ok(None)
