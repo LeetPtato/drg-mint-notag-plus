@@ -1,3 +1,7 @@
+mod collections;
+mod transfer;
+mod library;
+mod plugins;
 mod find_string;
 mod message;
 mod named_combobox;
@@ -298,6 +302,9 @@ const MODIO_LOGO_PNG: &[u8] = include_bytes!("../../assets/modio-cog-blue.png");
 const HEADER_PNG: &[u8] = include_bytes!("../../assets/header.png");
 
 pub struct App {
+    collections: collections::Collections,
+    library: library::Library,
+    plugins: plugins::Plugins,
     default_visuals: Visuals,
     args: Option<Vec<String>>,
     tx: Sender<message::Message>,
@@ -405,6 +412,9 @@ impl App {
         let state = State::init(dirs)?;
 
         Ok(Self {
+            collections: Default::default(),
+            library: Default::default(),
+            plugins: Default::default(),
             default_visuals: cc
                 .integration_info
                 .system_theme
@@ -507,7 +517,7 @@ impl App {
                 mod_configs.push(mc.clone());
             });
 
-        mod_configs.sort_by_key(|k| -k.priority);
+        mod_configs.sort_by_key(|k| std::cmp::Reverse(k.priority));
 
         for config in mod_configs {
             mods.push(config.spec.clone());
@@ -796,7 +806,8 @@ impl App {
                 }
 
                 if let Some(info) = &info {
-                    egui::ComboBox::from_id_source(row_index)
+                    if info.provider != "file" {
+                    egui::ComboBox::from_id_source((group, row_index))
                         .selected_text(
                             self.state
                                 .store
@@ -824,6 +835,7 @@ impl App {
                             }
                         });
 
+                    }
                     let unsatisfied_deps = if mc.enabled {
                         info.suggested_dependencies
                             .iter()
@@ -1043,7 +1055,7 @@ impl App {
                         },
                     );
 
-                    if mc.enabled {
+                    if mc.enabled && group.is_none() {
                         let is_duplicate = enabled_specs.iter().any(|(i, spec)| {
                             Some(row_index) != *i && info.spec.satisfies_dependency(spec)
                         });
@@ -1293,14 +1305,19 @@ impl App {
                     .iter_mut()
                     .map(|m| {
                         // fetch ModInfo up front because doing it in the comparator is slow
-                        let ModOrGroup::Individual(mc) = m else {
-                            unimplemented!("Item is not Individual \n{:?}", m);
+                        let info = match m {
+                            ModOrGroup::Individual(mc) => self.state.store.get_mod_info(&mc.spec),
+                            ModOrGroup::Group { .. } => None,
                         };
-                        let info = self.state.store.get_mod_info(&mc.spec);
                         (m, info)
                     })
                     .enumerate()
-                    .filter(|(_, (_, info))| tag_filter.matches(info.as_ref()))
+                    .filter(|(_, (item, info))| match item {
+                        ModOrGroup::Individual(_) => tag_filter.matches(info.as_ref()),
+                        ModOrGroup::Group { group_name, .. } => {
+                            !tag_filter.is_active() || groups_matching_filter.contains(group_name)
+                        }
+                    })
                     .sorted_by(|a, b| comp((a.1 .0, a.1 .1.as_ref()), (b.1 .0, b.1 .1.as_ref())))
                     .enumerate()
                     .for_each(|(visual_index, (store_index, item))| {
@@ -1697,6 +1714,10 @@ impl App {
                             }
                             ui.small("Reintegrate mods and restart the game to apply.");
                         });
+                        ui.end_row();
+
+                        ui.label("Local mods:");
+                        library::storage_controls(ui, &mut self.state);
                         ui.end_row();
 
                         ui.label("Confirm delete:");
@@ -2585,8 +2606,12 @@ fn sort_mods(
     config: SortingConfig,
 ) -> impl Fn((&ModOrGroup, Option<&ModInfo>), (&ModOrGroup, Option<&ModInfo>)) -> Ordering {
     move |(a, info_a), (b, info_b)| {
-        if matches!(a, ModOrGroup::Group { .. }) || matches!(b, ModOrGroup::Group { .. }) {
-            unimplemented!("Groups in sorting not implemented");
+        // Keep shared groups together and their members in manual order.
+        match (a, b) {
+            (ModOrGroup::Group { group_name: x, .. }, ModOrGroup::Group { group_name: y, .. }) => return x.cmp(y),
+            (ModOrGroup::Group { .. }, _) => return Ordering::Less,
+            (_, ModOrGroup::Group { .. }) => return Ordering::Greater,
+            _ => {}
         }
 
         let ModOrGroup::Individual(mc_a) = a else {
@@ -2741,6 +2766,24 @@ impl eframe::App for App {
         // message handling
         while let Ok(msg) = self.rx.try_recv() {
             msg.handle(self);
+        }
+
+        let idle = self.integrate_rid.is_none()
+            && self.update_rid.is_none()
+            && self.resolve_mod_rid.is_none()
+            && self.lint_rid.is_none()
+            && !self.confirm_update_mods_window
+            && self.pending_delete.is_none();
+        self.library.toolbar(ctx, &mut self.state, &mut self.collections, &mut self.plugins, idle);
+        if idle {
+            self.plugins.show(ctx, &self.state);
+        }
+        if self.state.config.libraries.rogue_core {
+            self.library.rogue_panel(ctx, &mut self.state);
+            return;
+        }
+        if idle {
+            self.collections.show(ctx, &mut self.state);
         }
 
         // begin draw
@@ -2996,7 +3039,8 @@ impl eframe::App for App {
                 });
                 count
             };
-            let total_mods = self.state.mod_data.profiles[&active_profile].mods.len();
+            let mut total_mods = 0;
+            self.state.mod_data.for_each_mod(&active_profile, |_| total_mods += 1);
 
             if named_combobox::ui(
                 ui,
@@ -3006,6 +3050,7 @@ impl eframe::App for App {
                 Some((active_mods, total_mods)),
                 self.state.config.confirm_deletion,
             ) {
+                self.pending_delete = None;
                 self.state.mod_data.save().unwrap();
             }
 
@@ -3147,24 +3192,6 @@ impl eframe::App for App {
             // must access memory outside of input lock to prevent deadlock
             let is_anything_focused = ctx.memory(|m| m.focused().is_some());
             ctx.input(|i| {
-                if !i.raw.dropped_files.is_empty()
-                    && self.integrate_rid.is_none()
-                    && self.update_rid.is_none()
-                {
-                    let mut mods = String::new();
-                    for f in i
-                        .raw
-                        .dropped_files
-                        .iter()
-                        .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy()))
-                    {
-                        mods.push_str(&f);
-                        mods.push('\n');
-                    }
-
-                    self.resolve_mod = mods.trim().to_string();
-                    message::ResolveMods::send(self, ctx, self.parse_mods(), false);
-                }
                 for e in &i.events {
                     match e {
                         egui::Event::Paste(s) => {
@@ -3780,6 +3807,16 @@ mod tests {
                 last_updated,
             }),
         )
+    }
+
+    #[test]
+    fn groups_sort_without_mixing_member_indices() {
+        let entry = ModOrGroup::Group {group_name: "Tools".into(), enabled: true};
+        let (item,info) = mk_mod("A", "a.pak", None);
+        let cmp = sort_mods(SortingConfig::default());
+        assert_eq!(cmp((&entry,None),(&item,info.as_ref())), Ordering::Less);
+        assert_eq!(cmp((&item,info.as_ref()),(&entry,None)), Ordering::Greater);
+        assert_eq!(cmp((&entry,None),(&entry,None)), Ordering::Equal);
     }
 
     #[test]

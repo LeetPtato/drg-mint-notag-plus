@@ -276,7 +276,7 @@ async fn action_integrate_profile(dirs: Dirs, action: ActionIntegrateProfile) ->
     state.mod_data.for_each_enabled_mod(&action.profile, |mc| {
         mod_configs.push(mc.clone());
     });
-    mod_configs.sort_by_key(|mc| -mc.priority);
+    mod_configs.sort_by_key(|mc| std::cmp::Reverse(mc.priority));
     let mods = mod_configs.into_iter().map(|mc| mc.spec).collect::<Vec<_>>();
 
     resolve_unordered_and_integrate_with_provider_init(
@@ -298,7 +298,7 @@ async fn action_lint(dirs: Dirs, action: ActionLint) -> Result<()> {
     state.mod_data.for_each_mod(&action.profile, |mc| {
         mod_configs.push(mc.clone());
     });
-    mod_configs.sort_by_key(|mc| -mc.priority);
+    mod_configs.sort_by_key(|mc| std::cmp::Reverse(mc.priority));
     let mods = mod_configs.into_iter().map(|mc| mc.spec).collect::<Vec<_>>();
 
     let mod_paths = resolve_ordered_with_provider_init(&mut state, &mods, init_provider).await?;
