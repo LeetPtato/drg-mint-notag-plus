@@ -22,6 +22,16 @@ It focuses on faster mod-list organization, tag filtering, pending mod update wo
 
 Changes since [`Strappazzon/drg-mint-notag` @ `v0.3.4`](https://github.com/Strappazzon/drg-mint-notag/releases/tag/v0.3.4):
 
+- **Game Libraries: Deep Rock Galactic & DRG: Rogue Core**
+  - Added a persisted **DRG / DRG: Rogue Core** selector in the top bar; Rogue Core keeps its own PAK path, local mod list, and managed deployment under `Content/Paks/~mint-rogue-core` with manifest-owned uninstall (experimental; verify in-game before release)
+- **Local Mod Storage**
+  - Added an optional **Move local mods on import** setting (off by default) that relocates imported local PAKs and ZIPs into a configurable local mods folder (default: `<data dir>/local-mods`, separated per game) using verified copies with no overwrites; folder controls (Browse / Default / Open) live under `Settings -> App Data`
+- **Profiles & Groups and Profile Transfer**
+  - Added a **Profiles & groups** window for creating, renaming and duplicating DRG profiles and shared mod groups, attaching groups, and moving selected members, plus metadata-only JSON profile export/import
+- **DLL Mods (UE4SS)**
+  - Added a **DLL mods** window for installing trusted C++ plugins into an existing UE4SS `Mods` folder (explicit trust confirmation, PE header check, no overwrites, `enabled.txt` markers); no runtime is bundled or installed
+- **Settings**
+  - Added a window-size reset and made settings content scroll in short windows so `Save` stays visible
 - **In-Game Server Browser Mod List & Optional `[MODDED]` Prefix**
   - Backported the rebuilt server-browser mod list tooltip widgets and native session mod-list reader from [`trumank/mint`](https://github.com/trumank/mint), fixing `"ERROR"` entries when hovering over modded MINT lobbies in the server browser
   - Added an **Enable MODDED Tag** switch under `Settings -> App Behavior` (off by default) to manually re-enable the `[MODDED]` server name prefix when hosting with gameplay-changing mods
