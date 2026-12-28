@@ -4,6 +4,19 @@
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- Game selector for **Deep Rock Galactic** and **Deep Rock Galactic: Rogue Core** (`DRG: Rogue Core`), persisted in `config.json`, with separate local mod lists, PAK path, and managed deployment (`Content/Paks/~mint-rogue-core`) for Rogue Core
+- **Local mod storage**: optional **Move local mods on import** setting (off by default) that relocates imported local PAKs and ZIPs into a configurable local mods folder (default: `<data dir>/local-mods`), with verified two-phase copies, collision/duplicate handling, and source files kept until the new reference is saved
+- **Profiles & groups** window for DRG profiles and shared mod groups (create, rename, duplicate, attach/detach, move members) plus JSON profile export/import
+- **DLL mods** window for standalone UE4SS C++ plugins: explicit trust confirmation, PE header check, no overwrites, and `enabled.txt` markers
+- Settings: local mods folder picker with default/open actions, window size reset, and scrolling for small window heights
+
+### Changed
+
+- Local mod imports (file picker and drag-and-drop of `.pak`/`.zip`) now add local mods directly and can be moved into the local mod library; other dropped paths keep the existing resolve flow
+- Mod sorting and tag filtering now handle shared mod groups without panicking
+
 ## [1.0.2] - 2026-12-24
 
 ### Fixed

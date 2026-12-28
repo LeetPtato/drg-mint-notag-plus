@@ -460,6 +460,8 @@ pub struct Config {
     pub show_changelog: bool,
     #[serde(default)]
     pub enable_modded_tag: bool,
+    #[serde(default)]
+    pub libraries: Libraries,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -541,6 +543,7 @@ impl Default for Config!["0.0.0"] {
             confirm_deletion: true,
             show_changelog: true,
             enable_modded_tag: false,
+            libraries: Default::default(),
         }
     }
 }
@@ -557,6 +560,7 @@ impl Default for Config!["0.1.0"] {
             confirm_deletion: true,
             show_changelog: true,
             enable_modded_tag: false,
+            libraries: Default::default(),
         }
     }
 }
@@ -571,8 +575,25 @@ impl From<Config!["0.0.0"]> for Config!["0.1.0"] {
             confirm_deletion: legacy.confirm_deletion,
             show_changelog: legacy.show_changelog,
             enable_modded_tag: legacy.enable_modded_tag,
+            libraries: legacy.libraries,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Libraries {
+    pub move_local: bool,
+    pub folder: Option<PathBuf>,
+    pub rogue_core: bool,
+    pub rogue_pak: Option<PathBuf>,
+    pub rogue_mods: Vec<LocalMod>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalMod {
+    pub path: PathBuf,
+    pub enabled: bool,
 }
 
 pub struct State {
@@ -666,15 +687,27 @@ fn read_mod_data_or_default(
         Err(e) => Err(e).context("failed to read `mod_data`.json")?,
     };
 
+    let migrate = |legacy: ModData_v0_0_0| {
+        VersionAnnotatedModData::V0_2_0(ModData_v0_1_0::from(legacy).into())
+    };
     let mod_data = match mod_data {
-        MaybeVersionedModData::Legacy(legacy) => VersionAnnotatedModData::V0_1_0(legacy.into()),
+        MaybeVersionedModData::Legacy(legacy) => migrate(legacy),
         MaybeVersionedModData::Versioned(v) => match v {
-            VersionAnnotatedModData::V0_0_0(md) => VersionAnnotatedModData::V0_1_0(md.into()),
+            VersionAnnotatedModData::V0_0_0(md) => migrate(md),
             VersionAnnotatedModData::V0_1_0(md) => VersionAnnotatedModData::V0_2_0(md.into()),
             VersionAnnotatedModData::V0_2_0(md) => VersionAnnotatedModData::V0_2_0(md),
         },
     };
 
+    for profile in mod_data.profiles.values() {
+        for entry in &profile.mods {
+            if let ModOrGroup::Group { group_name, .. } = entry {
+                if !mod_data.groups.contains_key(group_name) {
+                    bail!("Missing group {group_name} in mod data");
+                }
+            }
+        }
+    }
     Ok(mod_data)
 }
 
@@ -875,6 +908,9 @@ mod mod_data_tests {
         let json = r#"{"version":"0.1.0","provider_parameters":{}}"#;
         let config: super::VersionAnnotatedConfig = serde_json::from_str(json).unwrap();
         assert!(!config.enable_modded_tag);
+        assert!(!config.libraries.move_local);
+        assert!(!config.libraries.rogue_core);
+        assert!(config.libraries.rogue_mods.is_empty());
     }
 
     #[test]

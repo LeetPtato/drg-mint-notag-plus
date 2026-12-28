@@ -1,3 +1,7 @@
+mod collections;
+mod transfer;
+mod library;
+mod plugins;
 mod find_string;
 mod message;
 mod named_combobox;
@@ -52,11 +56,13 @@ use request_counter::{RequestCounter, RequestID};
 use self::message::ModDetails;
 use self::toggle_switch::toggle_switch;
 
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [900.0, 600.0];
+
 pub fn gui(dirs: Dirs, args: Option<Vec<String>>) -> Result<()> {
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 600.0])
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_drag_and_drop(true)
             .with_icon(std::sync::Arc::new(egui::IconData {
                 rgba: image::load_from_memory(include_bytes!("../../assets/icon-gui.ico"))
@@ -298,6 +304,9 @@ const MODIO_LOGO_PNG: &[u8] = include_bytes!("../../assets/modio-cog-blue.png");
 const HEADER_PNG: &[u8] = include_bytes!("../../assets/header.png");
 
 pub struct App {
+    collections: collections::Collections,
+    library: library::Library,
+    plugins: plugins::Plugins,
     default_visuals: Visuals,
     args: Option<Vec<String>>,
     tx: Sender<message::Message>,
@@ -405,6 +414,9 @@ impl App {
         let state = State::init(dirs)?;
 
         Ok(Self {
+            collections: Default::default(),
+            library: Default::default(),
+            plugins: Default::default(),
             default_visuals: cc
                 .integration_info
                 .system_theme
@@ -507,7 +519,7 @@ impl App {
                 mod_configs.push(mc.clone());
             });
 
-        mod_configs.sort_by_key(|k| -k.priority);
+        mod_configs.sort_by_key(|k| std::cmp::Reverse(k.priority));
 
         for config in mod_configs {
             mods.push(config.spec.clone());
@@ -796,7 +808,8 @@ impl App {
                 }
 
                 if let Some(info) = &info {
-                    egui::ComboBox::from_id_source(row_index)
+                    if info.provider != "file" {
+                    egui::ComboBox::from_id_source((group, row_index))
                         .selected_text(
                             self.state
                                 .store
@@ -824,6 +837,7 @@ impl App {
                             }
                         });
 
+                    }
                     let unsatisfied_deps = if mc.enabled {
                         info.suggested_dependencies
                             .iter()
@@ -1043,7 +1057,7 @@ impl App {
                         },
                     );
 
-                    if mc.enabled {
+                    if mc.enabled && group.is_none() {
                         let is_duplicate = enabled_specs.iter().any(|(i, spec)| {
                             Some(row_index) != *i && info.spec.satisfies_dependency(spec)
                         });
@@ -1293,14 +1307,19 @@ impl App {
                     .iter_mut()
                     .map(|m| {
                         // fetch ModInfo up front because doing it in the comparator is slow
-                        let ModOrGroup::Individual(mc) = m else {
-                            unimplemented!("Item is not Individual \n{:?}", m);
+                        let info = match m {
+                            ModOrGroup::Individual(mc) => self.state.store.get_mod_info(&mc.spec),
+                            ModOrGroup::Group { .. } => None,
                         };
-                        let info = self.state.store.get_mod_info(&mc.spec);
                         (m, info)
                     })
                     .enumerate()
-                    .filter(|(_, (_, info))| tag_filter.matches(info.as_ref()))
+                    .filter(|(_, (item, info))| match item {
+                        ModOrGroup::Individual(_) => tag_filter.matches(info.as_ref()),
+                        ModOrGroup::Group { group_name, .. } => {
+                            !tag_filter.is_active() || groups_matching_filter.contains(group_name)
+                        }
+                    })
                     .sorted_by(|a, b| comp((a.1 .0, a.1 .1.as_ref()), (b.1 .0, b.1 .1.as_ref())))
                     .enumerate()
                     .for_each(|(visual_index, (store_index, item))| {
@@ -1565,9 +1584,7 @@ impl App {
                     });
                 });
             });
-        if !open {
-            self.window_provider_parameters = None;
-        } else if check {
+        if check {
             window.check_error = None;
             let tx = window.tx.clone();
             let ctx = ctx.clone();
@@ -1581,6 +1598,8 @@ impl App {
                 ctx.request_repaint();
             });
             window.check_rid = Some((rid, handle));
+        } else if !open {
+            self.window_provider_parameters = None;
         }
     }
 
@@ -1606,11 +1625,23 @@ impl App {
         if let Some(window) = &mut self.settings_window {
             let mut open = true;
             let mut try_save = false;
+            let mut try_save_local_folder = false;
+            let local_mods_folder = self
+                .state
+                .config
+                .libraries
+                .folder
+                .clone()
+                .unwrap_or_else(|| self.state.dirs.data_dir.join("local-mods"));
 
             egui::Window::new("Settings")
                 .open(&mut open)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    let scroll_height = (ctx.available_rect().height() - 110.0).max(200.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(scroll_height)
+                        .show(ui, |ui| {
                     egui::Grid::new("grid").num_columns(2).show(ui, |ui| {
                         ui.heading("Game Data");
                         ui.end_row();
@@ -1630,10 +1661,8 @@ impl App {
                             .on_hover_text("Path to \"FSD-WindowsNoEditor.pak\" or \"FSD-WinGDK.pak\" located inside the Deep Rock Galactic installation directory under \"/FSD/Content/Paks\"");
                         ui.horizontal(|ui| {
                             let res = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut window.drg_pak_path
-                                )
-                                .desired_width(300.0),
+                                egui::TextEdit::singleline(&mut window.drg_pak_path)
+                                    .desired_width(300.0),
                             );
                             if res.changed() {
                                 window.drg_pak_path_err = None;
@@ -1646,7 +1675,8 @@ impl App {
                                     .add_filter("DRG pak", &["pak"])
                                     .pick_file()
                                 {
-                                    window.drg_pak_path = fsd_pak.to_string_lossy().to_string();
+                                    window.drg_pak_path =
+                                        fsd_pak.to_string_lossy().to_string();
                                     window.drg_pak_path_err = None;
                                 }
                             }
@@ -1680,6 +1710,47 @@ impl App {
                         }
                         ui.end_row();
 
+                        ui.label("Local mods folder:")
+                            .on_hover_text("Where imported local mods are moved when moving on import is enabled.");
+                        ui.horizontal(|ui| {
+                            let res = ui.add(
+                                egui::TextEdit::singleline(&mut window.local_mods_folder)
+                                    .desired_width(240.0)
+                                    .hint_text("Default (data directory/local-mods)"),
+                            );
+                            if res.changed() {
+                                window.local_mods_folder_err = None;
+                            }
+                            if is_committed(&res) {
+                                try_save_local_folder = true;
+                            }
+                            if ui.button("Browse...").clicked() {
+                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                    window.local_mods_folder = folder.display().to_string();
+                                    window.local_mods_folder_err = None;
+                                    try_save_local_folder = true;
+                                }
+                            }
+                            if ui.button("Default").clicked() {
+                                window.local_mods_folder.clear();
+                                window.local_mods_folder_err = None;
+                                try_save_local_folder = true;
+                            }
+                            if ui
+                                .button("Open")
+                                .on_hover_text(local_mods_folder.display().to_string())
+                                .clicked()
+                            {
+                                if let Err(error) = library::open_directory(&local_mods_folder) {
+                                    window.local_mods_folder_err = Some(error.to_string());
+                                }
+                            }
+                            if let Some(error) = &window.local_mods_folder_err {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
+                            }
+                        });
+                        ui.end_row();
+
                         ui.add_space(1.);
                         ui.end_row();
 
@@ -1696,6 +1767,20 @@ impl App {
                                 config.save().unwrap();
                             }
                             ui.small("Reintegrate mods and restart the game to apply.");
+                        });
+                        ui.end_row();
+
+                        ui.label("Move local mods on import:");
+                        ui.horizontal(|ui| {
+                            let config = &mut self.state.config;
+                            if ui
+                                .add(toggle_switch(&mut config.libraries.move_local))
+                                .on_hover_text("Move imported local PAKs and ZIPs into the local mods folder. The original file is removed after the new location is saved.")
+                                .changed()
+                            {
+                                config.save().unwrap();
+                            }
+                            ui.small("Only new imports are moved.");
                         });
                         ui.end_row();
 
@@ -1772,6 +1857,20 @@ impl App {
                         });
                         ui.end_row();
 
+                        ui.label("Window size:");
+                        if ui
+                            .add(egui::Button::new("Reset window size"))
+                            .on_hover_text("Restore the default window size.")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                DEFAULT_WINDOW_SIZE.into(),
+                            ));
+                        }
+                        ui.end_row();
+
                         ui.add_space(1.);
                         ui.end_row();
 
@@ -1790,6 +1889,7 @@ impl App {
                             ui.end_row();
                         }
                     });
+                        });
 
                     ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
                         if ui.add_enabled(window.drg_pak_path_err.is_none(), egui::Button::new("Save")).clicked() {
@@ -1801,6 +1901,37 @@ impl App {
                     });
 
                 });
+            if try_save_local_folder {
+                let trimmed = window.local_mods_folder.trim().to_owned();
+                let folder = if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    std::fs::canonicalize(&trimmed)
+                        .and_then(|path| {
+                            if path.is_dir() {
+                                Ok(Some(path))
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    "Local mods path is not a folder",
+                                ))
+                            }
+                        })
+                };
+                match folder {
+                    Ok(folder) => {
+                        if self.state.config.libraries.folder != folder {
+                            let previous = self.state.config.libraries.folder.clone();
+                            self.state.config.libraries.folder = folder;
+                            if let Err(error) = self.state.config.save() {
+                                self.state.config.libraries.folder = previous;
+                                window.local_mods_folder_err = Some(error.to_string());
+                            }
+                        }
+                    }
+                    Err(error) => window.local_mods_folder_err = Some(error.to_string()),
+                }
+            }
             if try_save {
                 if let Err(e) = is_drg_pak(&window.drg_pak_path).context("Selected pak path is not valid") {
                     window.drg_pak_path_err = Some(e.to_string());
@@ -2585,8 +2716,12 @@ fn sort_mods(
     config: SortingConfig,
 ) -> impl Fn((&ModOrGroup, Option<&ModInfo>), (&ModOrGroup, Option<&ModInfo>)) -> Ordering {
     move |(a, info_a), (b, info_b)| {
-        if matches!(a, ModOrGroup::Group { .. }) || matches!(b, ModOrGroup::Group { .. }) {
-            unimplemented!("Groups in sorting not implemented");
+        // Keep shared groups together and their members in manual order.
+        match (a, b) {
+            (ModOrGroup::Group { group_name: x, .. }, ModOrGroup::Group { group_name: y, .. }) => return x.cmp(y),
+            (ModOrGroup::Group { .. }, _) => return Ordering::Less,
+            (_, ModOrGroup::Group { .. }) => return Ordering::Greater,
+            _ => {}
         }
 
         let ModOrGroup::Individual(mc_a) = a else {
@@ -2688,6 +2823,8 @@ impl WindowProviderParameters {
 struct WindowSettings {
     drg_pak_path: String,
     drg_pak_path_err: Option<String>,
+    local_mods_folder: String,
+    local_mods_folder_err: Option<String>,
 }
 
 impl WindowSettings {
@@ -2698,9 +2835,18 @@ impl WindowSettings {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
+        let folder = state
+            .config
+            .libraries
+            .folder
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         Self {
             drg_pak_path: path,
             drg_pak_path_err: None,
+            local_mods_folder: folder,
+            local_mods_folder_err: None,
         }
     }
 }
@@ -2741,6 +2887,41 @@ impl eframe::App for App {
         // message handling
         while let Ok(msg) = self.rx.try_recv() {
             msg.handle(self);
+        }
+
+        let idle = self.integrate_rid.is_none()
+            && self.update_rid.is_none()
+            && self.resolve_mod_rid.is_none()
+            && self.lint_rid.is_none()
+            && !self.confirm_update_mods_window
+            && self.pending_delete.is_none();
+        self.library.toolbar(ctx, &mut self.state, &mut self.collections, &mut self.plugins, idle);
+        if idle {
+            self.plugins.show(ctx, &self.state);
+        }
+        if self.state.config.libraries.rogue_core {
+            self.library.rogue_panel(ctx, &mut self.state);
+            return;
+        }
+        if idle && self.integrate_rid.is_none() && self.update_rid.is_none() {
+            // Dropped archives are imported as local mods by the library toolbar; other
+            // dropped paths keep the existing resolve flow (unpacked mods, folders).
+            let other_drops = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.as_ref())
+                    .filter(|p| !library::is_archive(p))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            });
+            if !other_drops.is_empty() {
+                self.resolve_mod = other_drops.join("\n");
+                message::ResolveMods::send(self, ctx, self.parse_mods(), false);
+            }
+        }
+        if idle {
+            self.collections.show(ctx, &mut self.state);
         }
 
         // begin draw
@@ -2996,7 +3177,8 @@ impl eframe::App for App {
                 });
                 count
             };
-            let total_mods = self.state.mod_data.profiles[&active_profile].mods.len();
+            let mut total_mods = 0;
+            self.state.mod_data.for_each_mod(&active_profile, |_| total_mods += 1);
 
             if named_combobox::ui(
                 ui,
@@ -3006,6 +3188,7 @@ impl eframe::App for App {
                 Some((active_mods, total_mods)),
                 self.state.config.confirm_deletion,
             ) {
+                self.pending_delete = None;
                 self.state.mod_data.save().unwrap();
             }
 
@@ -3147,24 +3330,6 @@ impl eframe::App for App {
             // must access memory outside of input lock to prevent deadlock
             let is_anything_focused = ctx.memory(|m| m.focused().is_some());
             ctx.input(|i| {
-                if !i.raw.dropped_files.is_empty()
-                    && self.integrate_rid.is_none()
-                    && self.update_rid.is_none()
-                {
-                    let mut mods = String::new();
-                    for f in i
-                        .raw
-                        .dropped_files
-                        .iter()
-                        .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy()))
-                    {
-                        mods.push_str(&f);
-                        mods.push('\n');
-                    }
-
-                    self.resolve_mod = mods.trim().to_string();
-                    message::ResolveMods::send(self, ctx, self.parse_mods(), false);
-                }
                 for e in &i.events {
                     match e {
                         egui::Event::Paste(s) => {
@@ -3780,6 +3945,16 @@ mod tests {
                 last_updated,
             }),
         )
+    }
+
+    #[test]
+    fn groups_sort_without_mixing_member_indices() {
+        let entry = ModOrGroup::Group {group_name: "Tools".into(), enabled: true};
+        let (item,info) = mk_mod("A", "a.pak", None);
+        let cmp = sort_mods(SortingConfig::default());
+        assert_eq!(cmp((&entry,None),(&item,info.as_ref())), Ordering::Less);
+        assert_eq!(cmp((&item,info.as_ref()),(&entry,None)), Ordering::Greater);
+        assert_eq!(cmp((&entry,None),(&entry,None)), Ordering::Equal);
     }
 
     #[test]
