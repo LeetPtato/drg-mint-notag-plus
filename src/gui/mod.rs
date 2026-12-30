@@ -1,14 +1,24 @@
+mod bitfix_window;
+mod edit_history;
 mod find_string;
+mod folder_import;
+mod group_management;
 mod message;
+mod multi_select;
 mod named_combobox;
+mod profile_management;
 mod request_counter;
+mod settings_window;
 mod toggle_switch;
 
 //#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +26,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use eframe::egui::{Button, CollapsingHeader, Label, RichText, Visuals};
 use eframe::epaint::{Pos2, Vec2};
 use eframe::{
@@ -34,20 +44,32 @@ use tokio::{
 use tracing::{debug, trace};
 
 use crate::mod_lints::{LintId, LintReport, SplitAssetPair};
+use crate::state::installation_state::{self, InstallGate, InstallationTracker};
+use crate::state::local_mods;
 use crate::state::SortingConfig;
 use crate::Dirs;
 use crate::{
     integrate::uninstall,
-    is_drg_pak,
     providers::{
         ApprovalStatus, FetchProgress, ModInfo, ModSpecification, ModStore, ModioTags,
         ProviderFactory, RequiredStatus,
     },
-    state::{ModConfig, ModData_v0_2_0 as ModData, ModNotes_v0_0_0 as ModNotes, ModOrGroup, ModProfile, State},
+    state::{
+        new_id, ModConfig, ModData_v0_2_0 as ModData, ModNotes_v0_0_0 as ModNotes, ModOrGroup,
+        ModProfile, State,
+    },
 };
+use bitfix_window::BitfixWindow;
+use edit_history::ModEditHistory;
 use find_string::FindString;
+use folder_import::{FolderImportAction, FolderImportModal};
+use group_management::{GroupMenuAction, GroupUiState};
 use message::MessageHandle;
+use mint_lib::GameMode;
+use multi_select::MultiSelectState;
+use profile_management::{ManagementUiState, ProfileBarAction};
 use request_counter::{RequestCounter, RequestID};
+use settings_window::{SettingsAction, SettingsWindow};
 
 use self::message::ModDetails;
 use self::toggle_switch::toggle_switch;
@@ -99,7 +121,7 @@ pub enum GuiTheme {
 }
 
 impl GuiTheme {
-    fn visuals(self) -> Visuals {
+    pub(crate) fn visuals(self) -> Visuals {
         match self {
             GuiTheme::Light => Visuals::light(),
             GuiTheme::Dark => Visuals::dark(),
@@ -107,7 +129,7 @@ impl GuiTheme {
     }
 }
 
-#[derive(PartialEq, Debug, EnumIter, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Eq, Debug, EnumIter, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum SortBy {
     Enabled,
     Name,
@@ -221,7 +243,7 @@ pub enum TagMatchMode {
     Any,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagFilter {
     pub states: HashMap<ModTag, TagFilterState>,
     pub match_mode: TagMatchMode,
@@ -297,6 +319,100 @@ const HTTP_LOGO_PNG: &[u8] = include_bytes!("../../assets/globe.png");
 const MODIO_LOGO_PNG: &[u8] = include_bytes!("../../assets/modio-cog-blue.png");
 const HEADER_PNG: &[u8] = include_bytes!("../../assets/header.png");
 
+struct DndModItem<'a, T> {
+    id: egui::Id,
+    item: &'a mut T,
+}
+
+impl<'a, T> egui_dnd::DragDropItem for DndModItem<'a, T> {
+    fn id(&self) -> egui::Id {
+        self.id
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProfileCacheKey {
+    game: GameMode,
+    profile_name: String,
+    data_fingerprint: u64,
+    store_rev: u64,
+    notes_rev: u64,
+    pending_updates_fingerprint: u64,
+    sorting_config: Option<SortingConfig>,
+    tag_filter: TagFilter,
+    now_minute: u64,
+}
+
+struct CachedModRow {
+    info: Option<Arc<ModInfo>>,
+    name_lower: String,
+    selected_version_text: String,
+    local_badge: Option<&'static str>,
+    unsatisfied_deps: Vec<(ModSpecification, String, bool)>,
+    active_missing_deps: Vec<ModSpecification>,
+    has_missing_deps: bool,
+    has_dep_entries: bool,
+    actions_hover: String,
+    missing_deps_msg: Option<String>,
+    is_duplicate: bool,
+    age_label: String,
+    age_hover: String,
+    has_pending_update: bool,
+    note: Option<String>,
+    matches_tag_filter: bool,
+}
+
+struct CachedGroupUi {
+    enabled_count: usize,
+    total_count: usize,
+    rows: Vec<CachedModRow>,
+    sorted_order: Option<Vec<usize>>,
+    matches_tag_filter: bool,
+}
+
+enum CachedTopEntry {
+    Individual(CachedModRow),
+    Group(CachedGroupUi),
+}
+
+struct ProfileUiCache {
+    key: ProfileCacheKey,
+    active_mods_count: usize,
+    total_mods_count: usize,
+    group_names_snapshot: Vec<String>,
+    top_entries: Vec<CachedTopEntry>,
+    sorted_visible_indices: Option<Vec<usize>>,
+}
+
+impl ProfileUiCache {
+    fn any_search_match(&self, lower_query: &str) -> bool {
+        for entry in &self.top_entries {
+            match entry {
+                CachedTopEntry::Individual(row) => {
+                    if row.matches_tag_filter && row.name_lower.contains(lower_query) {
+                        return true;
+                    }
+                }
+                CachedTopEntry::Group(grp) => {
+                    for row in &grp.rows {
+                        if row.matches_tag_filter && row.name_lower.contains(lower_query) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct ProfileRenderState {
+    dnd_was_active: bool,
+    hovered_any_handle: bool,
+    mod_row_height: Option<f32>,
+}
+
 pub struct App {
     default_visuals: Visuals,
     args: Option<Vec<String>>,
@@ -314,7 +430,18 @@ pub struct App {
     search_string: String,
     scroll_to_match: bool,
     focus_search: bool,
-    settings_window: Option<WindowSettings>,
+    settings_window: Option<SettingsWindow>,
+    bitfix_window: Option<BitfixWindow>,
+    folder_import_modal: Option<FolderImportModal>,
+    management_ui: ManagementUiState,
+    group_ui: GroupUiState,
+    edit_history: ModEditHistory,
+    multi_select: MultiSelectState,
+    installation_tracker: InstallationTracker,
+    install_gate: Option<InstallGate>,
+    pending_launch_after_apply: Option<String>,
+    confirm_launch_modal: Option<String>,
+    status_details_modal: bool,
     about_window: Option<WindowAbout>,
     notes_window: HashMap<String, WindowNotes>,
     folder_texture_handle: Option<egui::TextureHandle>,
@@ -339,6 +466,8 @@ pub struct App {
     pub(crate) pending_update_mods: HashSet<u32>,
     confirm_update_mods_window: bool,
     tag_filter: TagFilter,
+    profile_ui_cache: Option<Box<ProfileUiCache>>,
+    profile_render_state: ProfileRenderState,
 }
 
 #[derive(Default)]
@@ -386,6 +515,22 @@ impl LastAction {
             ">1h ago".into()
         }
     }
+
+    fn next_repaint_delay(&self) -> Option<std::time::Duration> {
+        let elapsed = Instant::now().duration_since(self.timestamp);
+        let secs = elapsed.as_secs();
+        if secs < 60 {
+            let rem_nanos = 1_000_000_000u64.saturating_sub(u64::from(elapsed.subsec_nanos()));
+            Some(
+                std::time::Duration::from_nanos(rem_nanos)
+                    .max(std::time::Duration::from_millis(100)),
+            )
+        } else if secs < 3600 {
+            Some(std::time::Duration::from_secs(60 - (secs % 60)))
+        } else {
+            None
+        }
+    }
 }
 
 enum LastActionStatus {
@@ -426,6 +571,17 @@ impl App {
             scroll_to_match: false,
             focus_search: false,
             settings_window: None,
+            bitfix_window: None,
+            folder_import_modal: None,
+            management_ui: ManagementUiState::default(),
+            group_ui: GroupUiState::default(),
+            edit_history: ModEditHistory::default(),
+            multi_select: MultiSelectState::default(),
+            installation_tracker: InstallationTracker::default(),
+            install_gate: None,
+            pending_launch_after_apply: None,
+            confirm_launch_modal: None,
+            status_details_modal: false,
             about_window: None,
             notes_window: HashMap::default(),
             folder_texture_handle: None,
@@ -450,13 +606,113 @@ impl App {
             pending_update_mods: HashSet::default(),
             confirm_update_mods_window: false,
             tag_filter: TagFilter::default(),
+            profile_ui_cache: None,
+            profile_render_state: ProfileRenderState::default(),
         })
     }
 
+    pub(crate) fn poll_messages_and_reap_tasks(&mut self) {
+        // Snapshot pre-finished task IDs BEFORE draining rx to avoid racing with a
+        // task that sent its completion message and finished right after try_recv.
+        let fin_integrate = self
+            .integrate_rid
+            .as_ref()
+            .filter(|h| h.handle.is_finished())
+            .map(|h| h.rid);
+        let fin_resolve = self
+            .resolve_mod_rid
+            .as_ref()
+            .filter(|h| h.handle.is_finished())
+            .map(|h| h.rid);
+        let fin_update = self
+            .update_rid
+            .as_ref()
+            .filter(|h| h.handle.is_finished())
+            .map(|h| h.rid);
+        let fin_check = self
+            .check_updates_rid
+            .as_ref()
+            .filter(|h| h.handle.is_finished())
+            .map(|h| h.rid);
+        let fin_lint = self
+            .lint_rid
+            .as_ref()
+            .filter(|h| self.lint_report.is_none() && h.handle.is_finished())
+            .map(|h| h.rid);
+        let fin_details: Vec<(u32, RequestID)> = self
+            .fetch_mod_details_rid
+            .iter()
+            .filter(|(_, h)| h.handle.is_finished())
+            .map(|(id, h)| (*id, h.rid))
+            .collect();
+
+        while let Ok(msg) = self.rx.try_recv() {
+            msg.handle(self);
+        }
+
+        if fin_integrate.is_some()
+            && self.integrate_rid.as_ref().map(|h| h.rid) == fin_integrate
+        {
+            self.integrate_rid = None;
+            self.install_gate = None;
+            self.pending_launch_after_apply = None;
+            self.last_action = Some(LastAction::failure(
+                "Mod integration task terminated unexpectedly — check mint.log for details"
+                    .to_string(),
+            ));
+        }
+        if fin_resolve.is_some() && self.resolve_mod_rid.as_ref().map(|h| h.rid) == fin_resolve {
+            self.resolve_mod_rid = None;
+            self.last_action = Some(LastAction::failure(
+                "Mod resolution task terminated unexpectedly — check mint.log for details"
+                    .to_string(),
+            ));
+        }
+        if fin_update.is_some() && self.update_rid.as_ref().map(|h| h.rid) == fin_update {
+            self.update_rid = None;
+            self.last_action = Some(LastAction::failure(
+                "Cache update task terminated unexpectedly — check mint.log for details"
+                    .to_string(),
+            ));
+        }
+        if fin_lint.is_some() && self.lint_rid.as_ref().map(|h| h.rid) == fin_lint {
+            self.lint_rid = None;
+            if self.lint_report.is_none() {
+                self.lint_report_window = None;
+            }
+            self.last_action = Some(LastAction::failure(
+                "Lint task terminated unexpectedly — check mint.log for details".to_string(),
+            ));
+        }
+        if fin_check.is_some() && self.check_updates_rid.as_ref().map(|h| h.rid) == fin_check {
+            self.check_updates_rid = None;
+        }
+        for (id, rid) in fin_details {
+            if self.fetch_mod_details_rid.get(&id).map(|h| h.rid) == Some(rid) {
+                self.fetch_mod_details_rid.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn record_undo_snapshot_for(&mut self, game: GameMode) {
+        let snap: ModData = (**self.state.mod_data_for(game)).clone();
+        self.edit_history.record_snapshot(game, &snap);
+    }
+
+    pub(crate) fn open_modio_token_prompt(&mut self) {
+        if let Some(factory) = ModStore::get_provider_factories().find(|f| f.id == "modio") {
+            self.window_provider_parameters = Some(WindowProviderParameters::new(factory, &self.state));
+        }
+    }
+
     pub(crate) fn count_active_profile_pending_updates(&self) -> usize {
-        let active_profile = &self.state.mod_data.active_profile;
+        if self.pending_update_mods.is_empty() {
+            return 0;
+        }
+        let mod_data = self.state.active_mod_data();
+        let active_profile = &mod_data.active_profile;
         let mut count = 0;
-        self.state.mod_data.for_each_mod(active_profile, |mc| {
+        mod_data.for_each_mod(active_profile, |mc| {
             if self
                 .state
                 .store
@@ -469,60 +725,114 @@ impl App {
     }
 
     fn enabled_pending_update_mods(&self) -> Vec<(String, String)> {
-        let active_profile = &self.state.mod_data.active_profile;
+        if self.pending_update_mods.is_empty() {
+            return Vec::new();
+        }
+        let mod_data = self.state.active_mod_data();
+        let active_profile = &mod_data.active_profile;
         let mut mods = Vec::new();
         let mut seen_urls = HashSet::new();
-        self.state
-            .mod_data
-            .for_each_enabled_mod(active_profile, |mc| {
-                if self
+        mod_data.for_each_enabled_mod(active_profile, |mc| {
+            if self
+                .state
+                .store
+                .has_pending_update(&mc.spec, &self.pending_update_mods)
+                && seen_urls.insert(mc.spec.url.clone())
+            {
+                let name = self
                     .state
                     .store
-                    .has_pending_update(&mc.spec, &self.pending_update_mods)
-                    && seen_urls.insert(mc.spec.url.clone())
-                {
-                    let name = self
-                        .state
-                        .store
-                        .get_mod_info(&mc.spec)
-                        .map(|i| i.name)
-                        .unwrap_or_else(|| mc.spec.url.clone());
-                    mods.push((name, mc.spec.url.clone()));
-                }
-            });
+                    .get_mod_info(&mc.spec)
+                    .map(|i| i.name)
+                    .unwrap_or_else(|| mc.spec.url.clone());
+                mods.push((name, mc.spec.url.clone()));
+            }
+        });
         mods
     }
 
     fn start_integration(&mut self, ctx: &egui::Context) {
-        let Some(pak_path) = self.state.config.drg_pak_path.clone() else {
+        let game = self.state.active_game();
+        let Some(pak_path) = self.state.active_pak_path() else {
             return;
         };
-        let mut mod_configs = Vec::new();
-        let mut mods = Vec::new();
-        let active_profile = self.state.mod_data.active_profile.clone();
+        let mod_data = self.state.mod_data_for(game);
+        let active_profile = mod_data.active_profile.clone();
+        let mods: Vec<ModSpecification> = mod_data
+            .ordered_enabled_mods(&active_profile)
+            .into_iter()
+            .map(|mc| mc.spec)
+            .collect();
 
-        self.state
-            .mod_data
-            .for_each_enabled_mod(&active_profile, |mc| {
-                mod_configs.push(mc.clone());
-            });
+        let bitfix_scripts: Vec<(String, PathBuf)> = if game == GameMode::Drg {
+            self.state
+                .mod_data
+                .bitfix_scripts
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| {
+                    let p = PathBuf::from(&m.spec.url);
+                    let name = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| m.spec.url.clone());
+                    (name, p)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        mod_configs.sort_by_key(|k| -k.priority);
-
-        for config in mod_configs {
-            mods.push(config.spec.clone());
-        }
-
+        let gate = InstallGate::new();
+        self.install_gate = Some(gate.clone());
         self.last_action = None;
         self.integrate_rid = Some(message::Integrate::send(
             &mut self.request_counter,
+            game,
             self.state.store.clone(),
+            self.state.dirs.cache_dir.clone(),
             mods,
             pak_path,
             self.state.config.enable_modded_tag,
+            self.state.config.ue4ss_enabled,
+            self.state.config.ue4ss_zip_override.clone(),
+            self.state.config.rc_zip_override.clone(),
+            self.state.config.bitfix_enabled,
+            bitfix_scripts,
+            gate,
             self.tx.clone(),
             ctx.clone(),
         ));
+    }
+
+    fn active_game_launch_url(&self) -> String {
+        let game = self.state.active_game();
+        let rc_app_id = self
+            .state
+            .config
+            .rogue_core_pak_path
+            .as_ref()
+            .and_then(|_| mint_lib::RcInstallation::find().and_then(|i| i.steam_app_id));
+        game.steam_launch_url(rc_app_id)
+    }
+
+    fn maybe_relocate_paths(&mut self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        if !self.state.config.auto_move_local_mods {
+            return paths;
+        }
+        let target = self.state.effective_local_mods_dir();
+        match local_mods::relocate_dropped_paths(&paths, &target) {
+            Ok(moved) => {
+                self.state.store.clear_local_caches();
+                moved
+            }
+            Err(e) => {
+                self.last_action = Some(LastAction::failure(format!(
+                    "Failed to auto-move local mods: {e}"
+                )));
+                paths
+            }
+        }
     }
 
     fn set_custom_fonts(ctx: &egui::Context) {
@@ -550,17 +860,430 @@ impl App {
         ctx.set_fonts(fonts);
     }
 
-    fn ui_profile(&mut self, ui: &mut Ui, profile: &str) {
+    fn ensure_profile_ui_cache(
+        &mut self,
+        egui_ctx: &egui::Context,
+        profile_name: &str,
+        now_secs: u64,
+    ) {
+        let active_game = self.state.active_game();
         let sorting_config = self.get_sorting_config();
         let tag_filter = self.tag_filter.clone();
+        let mod_data = self.state.mod_data_for(active_game);
+
+        let mut hasher = DefaultHasher::new();
+        if let Some(prof) = mod_data.profiles.get(profile_name) {
+            prof.mods.hash(&mut hasher);
+            prof.ignored_dependencies.hash(&mut hasher);
+        }
+        for (gname, grp) in &mod_data.groups {
+            gname.hash(&mut hasher);
+            grp.id.hash(&mut hasher);
+            grp.tint_color.hash(&mut hasher);
+            grp.mods.hash(&mut hasher);
+        }
+        let data_fingerprint = hasher.finish();
+
+        let pending_updates_fingerprint = if self.pending_update_mods.is_empty() {
+            0
+        } else {
+            let mut acc = self.pending_update_mods.len() as u64;
+            for &id in &self.pending_update_mods {
+                acc = acc.wrapping_add((id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            }
+            acc
+        };
+
+        let key = ProfileCacheKey {
+            game: active_game,
+            profile_name: profile_name.to_string(),
+            data_fingerprint,
+            store_rev: self.state.store.metadata_revision(),
+            notes_rev: self.state.mod_notes.revision(),
+            pending_updates_fingerprint,
+            sorting_config: sorting_config.clone(),
+            tag_filter: tag_filter.clone(),
+            now_minute: now_secs / 60,
+        };
+
+        if self
+            .profile_ui_cache
+            .as_ref()
+            .is_some_and(|cached| cached.key == key)
+        {
+            return;
+        }
+
+        let group_names_snapshot: Vec<String> = mod_data.groups.keys().cloned().collect();
+        let Some(prof) = mod_data.profiles.get(profile_name) else {
+            self.profile_ui_cache = Some(Box::new(ProfileUiCache {
+                key,
+                active_mods_count: 0,
+                total_mods_count: 0,
+                group_names_snapshot,
+                top_entries: Vec::new(),
+                sorted_visible_indices: None,
+            }));
+            return;
+        };
+
+        let ignored_deps: Vec<ModSpecification> =
+            prof.ignored_dependencies.iter().cloned().collect();
+        let mut enabled_specs: Vec<(Option<usize>, ModSpecification)> = Vec::new();
+        for (i, item) in prof.mods.iter().enumerate() {
+            match item {
+                ModOrGroup::Individual(mc) => {
+                    if mc.enabled {
+                        enabled_specs.push((Some(i), mc.spec.clone()));
+                    }
+                }
+                ModOrGroup::Group {
+                    group_name,
+                    enabled,
+                    member_overrides,
+                    ..
+                } => {
+                    if *enabled {
+                        if let Some(grp) = mod_data.groups.get(group_name) {
+                            for m in &grp.mods {
+                                if member_overrides.enabled(m) {
+                                    enabled_specs.push((None, m.spec.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let active_mods_count = enabled_specs.len();
+        let total_mods_count = prof.mods.len();
+
+        let mut local_paths_to_probe: Vec<PathBuf> = Vec::new();
+        let mut dep_name_cache: HashMap<String, String> = HashMap::new();
+        let store = &self.state.store;
+        let mod_notes = &self.state.mod_notes.notes;
+        let pending_update_mods = &self.pending_update_mods;
+
+        let mut build_cached_row = |mc: &ModConfig,
+                                    is_enabled: bool,
+                                    top_row_index: Option<usize>|
+         -> CachedModRow {
+            let (info_opt, probe_path) = store.get_mod_info_nonblocking(&mc.spec);
+            if let Some(p) = probe_path {
+                local_paths_to_probe.push(p);
+            }
+            let matches_tag_filter = tag_filter.matches(info_opt.as_ref());
+            if let Some(info) = info_opt {
+                let name_lower = info.name.to_lowercase();
+                let selected_version_text = if info.provider == "file" {
+                    String::new()
+                } else {
+                    store.get_version_name(&mc.spec).unwrap_or_default()
+                };
+                let local_badge = if info.provider == "file" {
+                    store
+                        .peek_local_mod_kind(std::path::Path::new(&mc.spec.url))
+                        .and_then(|k| k.badge())
+                } else {
+                    None
+                };
+
+                let unsatisfied_deps = if is_enabled && !info.suggested_dependencies.is_empty() {
+                    info.suggested_dependencies
+                        .iter()
+                        .filter(|d| !enabled_specs.iter().any(|(_, s)| s.satisfies_dependency(d)))
+                        .map(|d| {
+                            let is_ignored =
+                                ignored_deps.iter().any(|ig| ig.satisfies_dependency(d));
+                            let display_name = dep_name_cache
+                                .entry(d.url.clone())
+                                .or_insert_with(|| dep_display_name(store, d))
+                                .clone();
+                            (d.clone(), display_name, is_ignored)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let active_missing_deps = unsatisfied_deps
+                    .iter()
+                    .filter(|(_, _, is_ignored)| !*is_ignored)
+                    .map(|(d, _, _)| d.clone())
+                    .collect::<Vec<_>>();
+                let has_missing_deps = !active_missing_deps.is_empty();
+                let has_dep_entries = !unsatisfied_deps.is_empty();
+
+                let mut actions_hover = if mc.priority != 0 {
+                    format!("More options (Load Priority: {})", mc.priority)
+                } else {
+                    "More options".to_string()
+                };
+                let missing_deps_msg = if has_missing_deps {
+                    let mut msg = "Add missing dependencies:".to_string();
+                    for dep in &active_missing_deps {
+                        msg.push('\n');
+                        msg.push_str(&dep.url);
+                    }
+                    actions_hover.push_str("\n\u{26A0} Missing dependencies");
+                    Some(msg)
+                } else if has_dep_entries {
+                    let n = unsatisfied_deps.len();
+                    actions_hover.push_str(&format!(
+                        "\n({n} ignored missing {})",
+                        if n == 1 { "dependency" } else { "dependencies" }
+                    ));
+                    None
+                } else {
+                    None
+                };
+
+                let is_duplicate = is_enabled
+                    && top_row_index.is_some()
+                    && enabled_specs
+                        .iter()
+                        .any(|(i, spec)| top_row_index != *i && info.spec.satisfies_dependency(spec));
+
+                let (age_label, age_hover) = if let Some(last_updated) = info.last_updated {
+                    format_last_updated_age(now_secs, last_updated)
+                } else {
+                    (
+                        "-".to_string(),
+                        "Not downloaded on this PC yet".to_string(),
+                    )
+                };
+
+                let has_pending_update = store.has_pending_update(&mc.spec, pending_update_mods);
+                let note_key = ModNotes::get_note_key(&info);
+                let note = mod_notes.get(&note_key).cloned();
+
+                CachedModRow {
+                    info: Some(Arc::new(info)),
+                    name_lower,
+                    selected_version_text,
+                    local_badge,
+                    unsatisfied_deps,
+                    active_missing_deps,
+                    has_missing_deps,
+                    has_dep_entries,
+                    actions_hover,
+                    missing_deps_msg,
+                    is_duplicate,
+                    age_label,
+                    age_hover,
+                    has_pending_update,
+                    note,
+                    matches_tag_filter,
+                }
+            } else {
+                CachedModRow {
+                    info: None,
+                    name_lower: mc.spec.url.to_lowercase(),
+                    selected_version_text: String::new(),
+                    local_badge: None,
+                    unsatisfied_deps: Vec::new(),
+                    active_missing_deps: Vec::new(),
+                    has_missing_deps: false,
+                    has_dep_entries: false,
+                    actions_hover: String::new(),
+                    missing_deps_msg: None,
+                    is_duplicate: false,
+                    age_label: String::new(),
+                    age_hover: String::new(),
+                    has_pending_update: false,
+                    note: None,
+                    matches_tag_filter,
+                }
+            }
+        };
+
+        let mut top_entries = Vec::with_capacity(prof.mods.len());
+        for (store_idx, item) in prof.mods.iter().enumerate() {
+            match item {
+                ModOrGroup::Individual(mc) => {
+                    top_entries.push(CachedTopEntry::Individual(build_cached_row(
+                        mc,
+                        mc.enabled,
+                        Some(store_idx),
+                    )));
+                }
+                ModOrGroup::Group {
+                    group_name,
+                    member_overrides,
+                    ..
+                } => {
+                    if let Some(group_data) = mod_data.groups.get(group_name) {
+                        let mut enabled_count = 0usize;
+                        let mut rows = Vec::with_capacity(group_data.mods.len());
+                        for m in &group_data.mods {
+                            let member_en = member_overrides.enabled(m);
+                            if member_en {
+                                enabled_count += 1;
+                            }
+                            rows.push(build_cached_row(m, member_en, None));
+                        }
+                        let matches_group_filter = !tag_filter.is_active()
+                            || rows.iter().any(|r| r.matches_tag_filter);
+                        let sorted_order = sorting_config.as_ref().map(|sc| {
+                            let comp = sort_mods(sc.clone());
+                            let wrapped: Vec<ModOrGroup> = group_data
+                                .mods
+                                .iter()
+                                .map(|m| {
+                                    let mut copy = m.clone();
+                                    copy.enabled = member_overrides.enabled(m);
+                                    ModOrGroup::Individual(copy)
+                                })
+                                .collect();
+                            let mut order: Vec<usize> = (0..group_data.mods.len()).collect();
+                            order.sort_by(|&ia, &ib| {
+                                comp(
+                                    (&wrapped[ia], rows[ia].info.as_deref()),
+                                    (&wrapped[ib], rows[ib].info.as_deref()),
+                                )
+                            });
+                            order
+                        });
+                        top_entries.push(CachedTopEntry::Group(CachedGroupUi {
+                            enabled_count,
+                            total_count: group_data.mods.len(),
+                            rows,
+                            sorted_order,
+                            matches_tag_filter: matches_group_filter,
+                        }));
+                    } else {
+                        top_entries.push(CachedTopEntry::Group(CachedGroupUi {
+                            enabled_count: 0,
+                            total_count: 0,
+                            rows: Vec::new(),
+                            sorted_order: None,
+                            matches_tag_filter: !tag_filter.is_active(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        let sorted_visible_indices = sorting_config.as_ref().map(|sc| {
+            let comp = sort_mods_with_groups(sc.clone());
+            let items_meta: Vec<_> = prof
+                .mods
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| match (m, &top_entries[idx]) {
+                    (ModOrGroup::Individual(mc), CachedTopEntry::Individual(row)) => {
+                        let info = row.info.as_deref();
+                        let prio = Some(mc.priority);
+                        let ts = info.and_then(|i| i.last_updated);
+                        (idx, info, prio, ts, row.matches_tag_filter)
+                    }
+                    (ModOrGroup::Group { group_name, .. }, CachedTopEntry::Group(grp_ui)) => {
+                        let max_prio = mod_data
+                            .groups
+                            .get(group_name)
+                            .and_then(|g| g.mods.iter().map(|mc| mc.priority).max());
+                        let max_ts = grp_ui
+                            .rows
+                            .iter()
+                            .filter_map(|r| r.info.as_deref().and_then(|i| i.last_updated))
+                            .max();
+                        (idx, None, max_prio, max_ts, grp_ui.matches_tag_filter)
+                    }
+                    _ => unreachable!(),
+                })
+                .collect();
+
+            let mut indices: Vec<usize> = items_meta
+                .iter()
+                .filter(|(_, _, _, _, passes_filter)| *passes_filter)
+                .map(|(idx, _, _, _, _)| *idx)
+                .collect();
+
+            indices.sort_by(|&ia, &ib| {
+                let ma = &items_meta[ia];
+                let mb = &items_meta[ib];
+                comp(
+                    (&prof.mods[ia], ma.1, ma.2, ma.3),
+                    (&prof.mods[ib], mb.1, mb.2, mb.3),
+                )
+            });
+            indices
+        });
+
+        self.profile_ui_cache = Some(Box::new(ProfileUiCache {
+            key,
+            active_mods_count,
+            total_mods_count,
+            group_names_snapshot,
+            top_entries,
+            sorted_visible_indices,
+        }));
+
+        if !local_paths_to_probe.is_empty() {
+            let ctx_clone = egui_ctx.clone();
+            self.state
+                .store
+                .prefetch_local_paths_async(local_paths_to_probe, move || {
+                    ctx_clone.request_repaint();
+                });
+        }
+    }
+
+    fn ui_profile(&mut self, ui: &mut Ui, profile: &str) {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        self.ensure_profile_ui_cache(ui.ctx(), profile, now_secs);
+        let cache = self.profile_ui_cache.take().unwrap();
+        let tag_filter_active = self.tag_filter.is_active();
+        let has_sorting = self.state.config.sorting_config.is_some();
 
+        let active_game = self.state.active_game();
+        let local_mods_dir = self.state.effective_local_mods_dir();
+        let (
+            need_visible_ids,
+            has_file_drop_hover,
+            pointer_down,
+            pointer_pressed,
+            pointer_released,
+            press_near_handle_col,
+        ) = ui.input(|i| {
+            let need_vis =
+                self.multi_select.active || (i.modifiers.ctrl && i.key_pressed(egui::Key::A));
+            let file_hover = !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty();
+            let near_handle = i
+                .pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos())
+                .is_some_and(|p| p.x <= 56.0);
+            (
+                need_vis,
+                file_hover,
+                i.pointer.any_down(),
+                i.pointer.any_pressed(),
+                i.pointer.any_released(),
+                near_handle,
+            )
+        });
+        let start_dnd = pointer_pressed
+            && (self.profile_render_state.hovered_any_handle || press_near_handle_col);
+        let continue_dnd = self.profile_render_state.dnd_was_active && (pointer_down || pointer_released);
+        let settle_dnd = self.profile_render_state.dnd_was_active && !pointer_down && !pointer_released;
+        let use_live_dnd = start_dnd || continue_dnd || settle_dnd;
+        self.profile_render_state.dnd_was_active = start_dnd || continue_dnd;
+        let hovered_handle_this_frame = std::cell::Cell::new(false);
+        let dnd_anim_time = if pointer_down { 0.12 } else { 0.0 };
+        let any_popup_open = ui.memory(|m| m.any_popup_open());
+        let can_virtualize_rows = !use_live_dnd && !self.scroll_to_match && !any_popup_open;
+        let measured_row_height = std::cell::Cell::new(self.profile_render_state.mod_row_height);
+
+        let mod_data_wrapper = match active_game {
+            GameMode::Drg => &mut self.state.mod_data,
+            GameMode::RogueCore => &mut self.state.rc_mod_data,
+        };
         let ModData {
             profiles, groups, ..
-        } = self.state.mod_data.deref_mut().deref_mut();
+        } = mod_data_wrapper.deref_mut().deref_mut();
 
         struct Ctx {
             needs_save: bool,
@@ -569,6 +1292,11 @@ impl App {
             add_deps: Option<Vec<ModSpecification>>,
             ignore_dep: Option<ModSpecification>,
             unignore_dep: Option<ModSpecification>,
+            group_action: GroupMenuAction,
+            move_to_group: Option<(usize, String)>,
+            move_out_of_group: Option<(String, usize)>,
+            top_dnd_update: Option<egui_dnd::DragDropResponse>,
+            group_dnd_updates: Vec<(String, egui_dnd::DragDropResponse)>,
         }
         let mut ctx = Ctx {
             needs_save: false,
@@ -577,41 +1305,18 @@ impl App {
             add_deps: None,
             ignore_dep: None,
             unignore_dep: None,
+            group_action: GroupMenuAction::None,
+            move_to_group: None,
+            move_out_of_group: None,
+            top_dnd_update: None,
+            group_dnd_updates: Vec::new(),
         };
 
-        let ui_profile = |ui: &mut Ui, profile: &mut ModProfile| {
-            let ignored_deps = profile
-                .ignored_dependencies
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            let enabled_specs = profile
-                .mods
-                .iter()
-                .enumerate()
-                .flat_map(|(i, m)| -> Box<dyn Iterator<Item = _>> {
-                    match m {
-                        ModOrGroup::Individual(mc) => {
-                            Box::new(mc.enabled.then_some((Some(i), mc.spec.clone())).into_iter())
-                        }
-                        ModOrGroup::Group {
-                            group_name,
-                            enabled,
-                        } => Box::new(
-                            enabled
-                                .then(|| groups.get(group_name))
-                                .flatten()
-                                .into_iter()
-                                .flat_map(|g| {
-                                    g.mods
-                                        .iter()
-                                        .filter_map(|m| m.enabled.then_some((None, m.spec.clone())))
-                                }),
-                        ),
-                    }
-                })
-                .collect::<Vec<_>>();
+        let multi_active = self.multi_select.active;
+        let visible_ids_collected = std::cell::RefCell::new(Vec::<String>::new());
+        let hovered_drop_group_cell = std::cell::RefCell::new(None::<String>);
 
+        let mut ui_profile = |ui: &mut Ui, profile_name: &str, profile: &mut ModProfile| {
             let ui_mod_tags = |ctx: &mut Ctx, ui: &mut Ui, info: &ModInfo| {
                 if let Some(ModioTags {
                     qol,
@@ -749,33 +1454,42 @@ impl App {
                               ui: &mut Ui,
                               group: Option<&str>,
                               row_index: usize,
-                              mc: &mut ModConfig| {
-                if !mc.enabled {
+                              row_cache: Option<&CachedModRow>,
+                              mc: &mut ModConfig,
+                              enabled_slot: &mut bool| {
+                let is_enabled = *enabled_slot;
+                if !is_enabled {
                     let vis = ui.visuals_mut();
                     vis.override_text_color = Some(vis.text_color());
                     vis.hyperlink_color = vis.text_color();
                 }
 
+                if multi_active {
+                    let mut checked = self.multi_select.is_selected(&mc.id);
+                    let resp = ui.checkbox(&mut checked, "");
+                    if resp.clicked() {
+                        let mods_key = ui.input(|i| i.modifiers);
+                        if mods_key.shift {
+                            let vis_ids = visible_ids_collected.borrow();
+                            self.multi_select.select_range(&vis_ids, &mc.id);
+                        } else {
+                            self.multi_select.toggle_one(&mc.id);
+                        }
+                    }
+                }
+                if need_visible_ids {
+                    visible_ids_collected.borrow_mut().push(mc.id.clone());
+                }
+
                 if ui
-                    .add(toggle_switch(&mut mc.enabled))
+                    .add(toggle_switch(enabled_slot))
                     .on_hover_text_at_pointer("Enabled?")
                     .changed()
                 {
                     ctx.needs_save = true;
                 }
 
-                /*
-                if ui
-                    .add(egui::Checkbox::without_text(&mut mc.required))
-                    .changed()
-                {
-                    needs_save = true;
-                }
-                */
-
-                let info = self.state.store.get_mod_info(&mc.spec);
-
-                if mc.enabled {
+                if is_enabled {
                     if let Some(req) = &self.integrate_rid {
                         match req.state.get(&mc.spec) {
                             Some(SpecFetchProgress::Progress { progress, size }) => {
@@ -795,87 +1509,44 @@ impl App {
                     }
                 }
 
-                if let Some(info) = &info {
-                    egui::ComboBox::from_id_source(row_index)
-                        .selected_text(
-                            self.state
-                                .store
-                                .get_version_name(&mc.spec)
-                                .unwrap_or_default(),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut mc.spec.url,
-                                info.spec.url.to_string(),
-                                self.state
-                                    .store
-                                    .get_version_name(&info.spec)
-                                    .unwrap_or_default(),
-                            );
-                            for version in info.versions.iter().rev() {
+                if let Some((rc, info)) = row_cache.and_then(|rc| rc.info.as_deref().map(|i| (rc, i))) {
+                    if info.provider == "file" {
+                        paint_disabled_local_version_box(ui);
+                    } else {
+                        egui::ComboBox::from_id_source(("ver", group, row_index))
+                            .selected_text(&rc.selected_version_text)
+                            .show_ui(ui, |ui| {
+                                let prev_url = mc.spec.url.clone();
                                 ui.selectable_value(
                                     &mut mc.spec.url,
-                                    version.url.to_string(),
+                                    info.spec.url.to_string(),
                                     self.state
                                         .store
-                                        .get_version_name(version)
+                                        .get_version_name(&info.spec)
                                         .unwrap_or_default(),
                                 );
-                            }
-                        });
-
-                    let unsatisfied_deps = if mc.enabled {
-                        info.suggested_dependencies
-                            .iter()
-                            .filter(|d| !enabled_specs.iter().any(|(_, s)| s.satisfies_dependency(d)))
-                            .map(|d| {
-                                let is_ignored =
-                                    ignored_deps.iter().any(|ig| ig.satisfies_dependency(d));
-                                let display_name = dep_display_name(&self.state.store, d);
-                                (d.clone(), display_name, is_ignored)
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    let active_missing_deps = unsatisfied_deps
-                        .iter()
-                        .filter(|(_, _, is_ignored)| !*is_ignored)
-                        .map(|(d, _, _)| d.clone())
-                        .collect::<Vec<_>>();
-                    let has_missing_deps = !active_missing_deps.is_empty();
-                    let has_dep_entries = !unsatisfied_deps.is_empty();
-
-                    let mut actions_hover = if mc.priority != 0 {
-                        format!("More options (Load Priority: {})", mc.priority)
-                    } else {
-                        "More options".to_string()
-                    };
-                    let missing_deps_msg = if has_missing_deps {
-                        let mut msg = "Add missing dependencies:".to_string();
-                        for dep in &active_missing_deps {
-                            msg.push('\n');
-                            msg.push_str(&dep.url);
-                        }
-                        actions_hover.push_str("\n\u{26A0} Missing dependencies");
-                        Some(msg)
-                    } else if has_dep_entries {
-                        let n = unsatisfied_deps.len();
-                        actions_hover.push_str(&format!(
-                            "\n({n} ignored missing {})",
-                            if n == 1 { "dependency" } else { "dependencies" }
-                        ));
-                        None
-                    } else {
-                        None
-                    };
+                                for version in info.versions.iter().rev() {
+                                    ui.selectable_value(
+                                        &mut mc.spec.url,
+                                        version.url.to_string(),
+                                        self.state
+                                            .store
+                                            .get_version_name(version)
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                if mc.spec.url != prev_url {
+                                    ctx.needs_save = true;
+                                }
+                            });
+                    }
 
                     mod_actions_menu(
                         ui,
                         ("mod_actions", group, row_index),
-                        has_missing_deps,
-                        has_dep_entries,
-                        &actions_hover,
+                        rc.has_missing_deps,
+                        rc.has_dep_entries,
+                        &rc.actions_hover,
                         |ui| {
                             ui.horizontal(|ui| {
                                 ui.label("Load Priority:");
@@ -972,7 +1643,7 @@ impl App {
                                         ui.memory_mut(|mem| mem.close_popup());
                                     }
 
-                                    if let Some(msg) = &missing_deps_msg {
+                                    if let Some(msg) = &rc.missing_deps_msg {
                                         let warn_color = ui.visuals().warn_fg_color;
                                         if ui
                                             .button(
@@ -982,14 +1653,32 @@ impl App {
                                             .on_hover_text(msg)
                                             .clicked()
                                         {
-                                            ctx.add_deps = Some(active_missing_deps);
+                                            ctx.add_deps = Some(rc.active_missing_deps.clone());
                                             ui.memory_mut(|mem| mem.close_popup());
                                         }
+                                    }
+
+                                    if let Some(gname) = group {
+                                        if ui.button("Move out of group").clicked() {
+                                            ctx.move_out_of_group = Some((gname.to_string(), row_index));
+                                            ui.memory_mut(|mem| mem.close_popup());
+                                        }
+                                    } else if !cache.group_names_snapshot.is_empty() {
+                                        ui.menu_button("Move to group", |ui| {
+                                            ui.set_min_width(150.0);
+                                            ui.set_max_width(150.0);
+                                            for gname in &cache.group_names_snapshot {
+                                                if ui.button(gname).clicked() {
+                                                    ctx.move_to_group = Some((row_index, gname.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
                                     }
                                 });
                             });
 
-                            if has_dep_entries {
+                            if rc.has_dep_entries {
                                 ui.separator();
                                 ui.label(
                                     RichText::new("Missing dependencies:")
@@ -997,7 +1686,7 @@ impl App {
                                         .color(Color32::GRAY),
                                 );
                                 let warn_color = ui.visuals().warn_fg_color;
-                                for (dep, dep_name, is_ignored) in &unsatisfied_deps {
+                                for (dep, dep_name, is_ignored) in &rc.unsatisfied_deps {
                                     ui.horizontal(|ui| {
                                         let short_name = truncate_chars(dep_name, 22);
                                         let label_text = if *is_ignored {
@@ -1043,21 +1732,16 @@ impl App {
                         },
                     );
 
-                    if mc.enabled {
-                        let is_duplicate = enabled_specs.iter().any(|(i, spec)| {
-                            Some(row_index) != *i && info.spec.satisfies_dependency(spec)
-                        });
-                        if is_duplicate
-                            && ui
-                                .button(
-                                    egui::RichText::new("\u{26A0}")
-                                        .color(ui.visuals().warn_fg_color),
-                                )
-                                .on_hover_text_at_pointer("Remove duplicate")
-                                .clicked()
-                        {
-                            ctx.btn_remove = Some(row_index);
-                        }
+                    if rc.is_duplicate
+                        && ui
+                            .button(
+                                egui::RichText::new("\u{26A0}")
+                                    .color(ui.visuals().warn_fg_color),
+                            )
+                            .on_hover_text_at_pointer("Remove duplicate")
+                            .clicked()
+                    {
+                        ctx.btn_remove = Some(row_index);
                     }
 
                     let vis = ui.visuals();
@@ -1090,15 +1774,8 @@ impl App {
                         |ui| {
                             ui.style_mut().wrap = Some(false);
                             ui.set_min_width(62.0);
-                            if let Some(last_updated) = info.last_updated {
-                                let (label, hover_text) =
-                                    format_last_updated_age(now_secs, last_updated);
-                                ui.label(egui::RichText::new(label).color(Color32::GRAY))
-                                    .on_hover_text(hover_text);
-                            } else {
-                                ui.label(egui::RichText::new("-").color(Color32::GRAY))
-                                    .on_hover_text("Not downloaded on this PC yet");
-                            }
+                            ui.label(egui::RichText::new(&rc.age_label).color(Color32::GRAY))
+                                .on_hover_text(&rc.age_hover);
                         },
                     );
 
@@ -1118,7 +1795,7 @@ impl App {
                                     ui.ctx().load_texture("modio-logo", image, Default::default())
                                 });
                             let mut img = egui::Image::new(texture).fit_to_exact_size([16.0, 16.0].into());
-                            if !mc.enabled {
+                            if !is_enabled {
                                 img = img.tint(Color32::LIGHT_RED);
                             }
                             ui.add(img);
@@ -1138,7 +1815,7 @@ impl App {
                                     ui.ctx().load_texture("http-logo", image, Default::default())
                                 });
                             let mut img = egui::Image::new(texture).fit_to_exact_size([16.0, 16.0].into());
-                            if !mc.enabled {
+                            if !is_enabled {
                                 img = img.tint(Color32::LIGHT_RED);
                             }
                             ui.add(img);
@@ -1158,27 +1835,63 @@ impl App {
                                     ui.ctx().load_texture("folder-logo", image, Default::default())
                                 });
                             let mut img = egui::Image::new(texture).fit_to_exact_size([16.0, 16.0].into());
-                            if !mc.enabled {
+                            if !is_enabled {
                                 img = img.tint(Color32::LIGHT_RED);
                             }
                             ui.add(img);
+                            if let Some(badge) = rc.local_badge {
+                                let badge_color = if badge == "MISSING" {
+                                    ui.visuals().error_fg_color
+                                } else {
+                                    Color32::LIGHT_BLUE
+                                };
+                                ui.label(RichText::new(format!("[{badge}]")).small().color(badge_color));
+                            }
                         }
                         _ => unimplemented!("unimplemented provider kind"),
                     }
 
-                    if self
-                        .state
-                        .store
-                        .has_pending_update(&mc.spec, &self.pending_update_mods)
-                    {
-                        paint_pending_update_icon(ui, mc.enabled);
+                    if rc.has_pending_update {
+                        paint_pending_update_icon(ui, is_enabled);
                     }
 
-                    let res = ui.hyperlink_to(job, &mc.spec.url);
+                    let is_local_file = info.provider == "file";
+                    let res = if is_local_file {
+                        let (mut link, was_truncated) = add_truncated_mod_link(ui, job);
+                        if was_truncated || ui.style().url_in_tooltip {
+                            link = link.on_hover_text(&info.name);
+                        }
+                        if link.clicked() {
+                            if let Err(e) = opener::open(std::path::Path::new(&mc.spec.url)) {
+                                self.last_action = Some(LastAction::failure(format!(
+                                    "Failed to open {}: {e}",
+                                    mc.spec.url
+                                )));
+                            }
+                        }
+                        link
+                    } else {
+                        ui.hyperlink_to(job, &mc.spec.url)
+                    };
                     res.context_menu(|ui| {
-                        if ui.button("Copy URL").clicked() {
+                        let copy_label = if is_local_file {
+                            "Copy path"
+                        } else {
+                            "Copy URL"
+                        };
+                        if ui.button(copy_label).clicked() {
                             ui.output_mut(|o| o.copied_text = mc.spec.url.to_owned());
                             ui.close_menu();
+                        }
+                        if is_local_file {
+                            if let Some(parent) = std::path::Path::new(&mc.spec.url).parent() {
+                                if !parent.as_os_str().is_empty()
+                                    && ui.button("Open containing folder").clicked()
+                                {
+                                    let _ = opener::open(parent);
+                                    ui.close_menu();
+                                }
+                            }
                         }
                     });
 
@@ -1187,8 +1900,7 @@ impl App {
                         ctx.scroll_to_match = false;
                     }
 
-                    let note_key = ModNotes::get_note_key(info);
-                    if let Some(note) = self.state.mod_notes.notes.get(&note_key) {
+                    if let Some(note) = &rc.note {
                         let max_chars = ((ui.available_width() / (ui.text_style_height(&egui::TextStyle::Body) * 0.6)) as usize).saturating_sub(3).max(5);
                         let note_sum = note.chars().take(max_chars).collect::<String>();
                         let note_str = if note.len() > max_chars {
@@ -1204,34 +1916,64 @@ impl App {
                         .on_hover_text(note);
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui_mod_tags(ctx, ui, info);
-                    });
+                    if info.modio_tags.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui_mod_tags(ctx, ui, info);
+                        });
+                    }
                 } else {
-                    let res = ui.hyperlink(&mc.spec.url);
+                    let is_local_path = !mc.spec.url.contains("://");
+                    let res = if is_local_path {
+                        let mut job = LayoutJob::default();
+                        job.append(
+                            &mc.spec.url,
+                            0.0,
+                            TextFormat {
+                                color: ui.visuals().hyperlink_color,
+                                ..Default::default()
+                            },
+                        );
+                        let (mut link, was_truncated) = add_truncated_mod_link(ui, job);
+                        if was_truncated || ui.style().url_in_tooltip {
+                            link = link.on_hover_text(&mc.spec.url);
+                        }
+                        if link.clicked() {
+                            if let Err(e) = opener::open(std::path::Path::new(&mc.spec.url)) {
+                                self.last_action = Some(LastAction::failure(format!(
+                                    "Failed to open {}: {e}",
+                                    mc.spec.url
+                                )));
+                            }
+                        }
+                        link
+                    } else {
+                        ui.hyperlink(&mc.spec.url)
+                    };
                     res.context_menu(|ui| {
-                        if ui.button("Copy URL").clicked() {
+                        let copy_label = if is_local_path {
+                            "Copy path"
+                        } else {
+                            "Copy URL"
+                        };
+                        if ui.button(copy_label).clicked() {
                             ui.output_mut(|o| o.copied_text = mc.spec.url.to_owned());
                             ui.close_menu();
+                        }
+                        if is_local_path {
+                            if let Some(parent) = std::path::Path::new(&mc.spec.url).parent() {
+                                if !parent.as_os_str().is_empty()
+                                    && ui.button("Open containing folder").clicked()
+                                {
+                                    let _ = opener::open(parent);
+                                    ui.close_menu();
+                                }
+                            }
                         }
                     });
                 }
             };
 
-            let groups_matching_filter = if tag_filter.is_active() {
-                groups
-                    .iter()
-                    .filter(|(_, g)| {
-                        g.mods.iter().any(|m| {
-                            let info = self.state.store.get_mod_info(&m.spec);
-                            tag_filter.matches(info.as_ref())
-                        })
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect::<HashSet<_>>()
-            } else {
-                HashSet::new()
-            };
+            let search_lower = self.search_string.to_lowercase();
 
             let mut ui_item =
                 |ctx: &mut Ctx, ui: &mut Ui, mc: &mut ModOrGroup, row_index: usize| {
@@ -1242,7 +1984,10 @@ impl App {
                         ui.visuals_mut().widgets.active.fg_stroke.color = Color32::WHITE;
                         if ui
                             .add(Button::new("\u{1F5D1}"))
-                            .on_hover_text_at_pointer("Delete mod")
+                            .on_hover_text_at_pointer(match mc {
+                                ModOrGroup::Individual(_) => "Delete mod",
+                                ModOrGroup::Group { .. } => "Detach group from profile",
+                            })
                             .clicked()
                         {
                             ctx.btn_remove = Some(row_index);
@@ -1251,101 +1996,433 @@ impl App {
 
                     match mc {
                         ModOrGroup::Individual(mc) => {
-                            ui_mod(ctx, ui, None, row_index, mc);
+                            let row_cache = match cache.top_entries.get(row_index) {
+                                Some(CachedTopEntry::Individual(r)) => Some(r),
+                                _ => None,
+                            };
+                            let mut enabled_val = mc.enabled;
+                            ui_mod(ctx, ui, None, row_index, row_cache, mc, &mut enabled_val);
+                            if enabled_val != mc.enabled {
+                                mc.enabled = enabled_val;
+                                ctx.needs_save = true;
+                            }
                         }
                         ModOrGroup::Group {
                             ref group_name,
                             enabled,
+                            ref mut member_overrides,
+                            ..
                         } => {
-                            if ui
-                                .add(toggle_switch(enabled))
-                                .on_hover_text_at_pointer("Enabled?")
-                                .changed()
-                            {
-                                ctx.needs_save = true;
-                            }
-                            ui.collapsing(group_name, |ui| {
-                                for (index, m) in groups
-                                    .get_mut(group_name)
-                                    .unwrap()
-                                    .mods
-                                    .iter_mut()
-                                    .enumerate()
-                                {
-                                    if tag_filter.is_active() {
-                                        let info = self.state.store.get_mod_info(&m.spec);
-                                        if !tag_filter.matches(info.as_ref()) {
-                                            continue;
-                                        }
+                            let gname = group_name.clone();
+                            let is_open = self.group_ui.is_open(&gname);
+                            let tint = groups
+                                .get(&gname)
+                                .and_then(|g| g.tint_color.as_deref())
+                                .and_then(group_management::tint_color_by_name);
+                            let grp_cache = match cache.top_entries.get(row_index) {
+                                Some(CachedTopEntry::Group(g)) => Some(g),
+                                _ => None,
+                            };
+
+                            ui.vertical(|ui| {
+                                let header_resp = ui.horizontal(|ui| {
+                                    if let Some(color) = tint {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(4.0, 18.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::Rounding::same(2.0),
+                                            color,
+                                        );
                                     }
-                                    ui.horizontal(|ui| ui_mod(ctx, ui, Some(group_name), index, m));
+                                    if ui
+                                        .small_button(if is_open { "\u{25BE}" } else { "\u{25B8}" })
+                                        .clicked()
+                                    {
+                                        self.group_ui.toggle(&gname);
+                                    }
+                                    if ui
+                                        .add(toggle_switch(enabled))
+                                        .on_hover_text_at_pointer("Enable group?")
+                                        .changed()
+                                    {
+                                        ctx.needs_save = true;
+                                    }
+
+                                    let (enabled_count, total_count, has_search_hit) =
+                                        if let Some(gc) = grp_cache {
+                                            let hit = !search_lower.is_empty()
+                                                && gc
+                                                    .rows
+                                                    .iter()
+                                                    .any(|r| r.name_lower.contains(&search_lower));
+                                            (gc.enabled_count, gc.total_count, hit)
+                                        } else {
+                                            (0, 0, false)
+                                        };
+
+                                    ui.label(RichText::new(&gname).strong());
+                                    ui.label(
+                                        RichText::new(format!("({enabled_count}/{total_count})"))
+                                            .small()
+                                            .color(Color32::GRAY),
+                                    );
+                                    if !is_open && has_search_hit {
+                                        ui.label(
+                                            RichText::new("match")
+                                                .small()
+                                                .color(Color32::BLACK)
+                                                .background_color(Color32::YELLOW),
+                                        );
+                                    }
+
+                                    let rename_buf = self
+                                        .group_ui
+                                        .rename_buffers
+                                        .entry(gname.clone())
+                                        .or_default();
+                                    let current_tint = groups
+                                        .get(&gname)
+                                        .and_then(|g| g.tint_color.as_deref());
+                                    let menu_action = group_management::show_group_actions_menu(
+                                        ui,
+                                        row_index,
+                                        &gname,
+                                        current_tint,
+                                        rename_buf,
+                                    );
+                                    if !matches!(menu_action, GroupMenuAction::None) {
+                                        ctx.group_action = menu_action;
+                                    }
+                                });
+
+                                if has_file_drop_hover
+                                    && ui.rect_contains_pointer(header_resp.response.rect)
+                                {
+                                    *hovered_drop_group_cell.borrow_mut() = Some(gname.clone());
+                                }
+
+                                if is_open {
+                                    let body_resp = ui.indent(("group_body", active_game, &gname), |ui| {
+                                        if let Some(group_data) = groups.get_mut(&gname) {
+                                            if has_sorting {
+                                                let fallback_order: Vec<usize>;
+                                                let order: &[usize] =
+                                                    if let Some(ord) = grp_cache.and_then(|gc| gc.sorted_order.as_deref()) {
+                                                        ord
+                                                    } else {
+                                                        fallback_order = (0..group_data.mods.len()).collect();
+                                                        &fallback_order
+                                                    };
+                                                for &index in order {
+                                                    let Some(m) = group_data.mods.get_mut(index) else {
+                                                        continue;
+                                                    };
+                                                    let member_cache = grp_cache.and_then(|gc| gc.rows.get(index));
+                                                    if tag_filter_active
+                                                        && !member_cache.is_some_and(|mc| mc.matches_tag_filter)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let mut member_en = member_overrides.enabled(m);
+                                                    ui.horizontal(|ui| {
+                                                        if let Some(color) = tint {
+                                                            let (rect, _) = ui.allocate_exact_size(
+                                                                Vec2::new(3.0, 16.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                rect,
+                                                                egui::Rounding::same(1.0),
+                                                                color.linear_multiply(0.75),
+                                                            );
+                                                        }
+                                                        ui_mod(
+                                                            ctx,
+                                                            ui,
+                                                            Some(&gname),
+                                                            index,
+                                                            member_cache,
+                                                            m,
+                                                            &mut member_en,
+                                                        );
+                                                    });
+                                                    if member_en != member_overrides.enabled(m) {
+                                                        member_overrides.set(m, member_en);
+                                                        ctx.needs_save = true;
+                                                    }
+                                                }
+                                            } else if tag_filter_active {
+                                                for (index, m) in group_data.mods.iter_mut().enumerate() {
+                                                    let member_cache = grp_cache.and_then(|gc| gc.rows.get(index));
+                                                    if !member_cache.is_some_and(|mc| mc.matches_tag_filter) {
+                                                        continue;
+                                                    }
+                                                    let mut member_en = member_overrides.enabled(m);
+                                                    ui.horizontal(|ui| {
+                                                        if let Some(color) = tint {
+                                                            let (rect, _) = ui.allocate_exact_size(
+                                                                Vec2::new(3.0, 16.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                rect,
+                                                                egui::Rounding::same(1.0),
+                                                                color.linear_multiply(0.75),
+                                                            );
+                                                        }
+                                                        ui_mod(
+                                                            ctx,
+                                                            ui,
+                                                            Some(&gname),
+                                                            index,
+                                                            member_cache,
+                                                            m,
+                                                            &mut member_en,
+                                                        );
+                                                    });
+                                                    if member_en != member_overrides.enabled(m) {
+                                                        member_overrides.set(m, member_en);
+                                                        ctx.needs_save = true;
+                                                    }
+                                                }
+                                            } else if use_live_dnd {
+                                                let dnd_res = egui_dnd::dnd(
+                                                    ui,
+                                                    ui.make_persistent_id(("group_dnd", active_game, &gname)),
+                                                )
+                                                .with_mouse_config(egui_dnd::DragDropConfig::mouse())
+                                                .with_swap_animation_time(dnd_anim_time)
+                                                .with_return_animation_time(0.0)
+                                                .show(
+                                                    group_data.mods.iter_mut().map(|m| DndModItem {
+                                                        id: egui::Id::new((
+                                                            "grp_mod",
+                                                            active_game,
+                                                            &gname,
+                                                            m.effective_member_key(),
+                                                        )),
+                                                        item: m,
+                                                    }),
+                                                    |ui, entry, handle, state| {
+                                                        let row_id = entry.id;
+                                                        let m = entry.item;
+                                                        let member_cache = grp_cache
+                                                            .and_then(|gc| gc.rows.get(state.index));
+                                                        let mut member_en =
+                                                            member_overrides.enabled(m);
+                                                        run_row_ui(ui, row_id, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                if let Some(color) = tint {
+                                                                    let (rect, _) =
+                                                                        ui.allocate_exact_size(
+                                                                            Vec2::new(3.0, 16.0),
+                                                                            egui::Sense::hover(),
+                                                                        );
+                                                                    ui.painter().rect_filled(
+                                                                        rect,
+                                                                        egui::Rounding::same(1.0),
+                                                                        color.linear_multiply(0.75),
+                                                                    );
+                                                                }
+                                                                handle.ui(ui, |ui| {
+                                                                    ui.label("\u{2630}");
+                                                                });
+                                                                ui_mod(
+                                                                    ctx,
+                                                                    ui,
+                                                                    Some(&gname),
+                                                                    state.index,
+                                                                    member_cache,
+                                                                    m,
+                                                                    &mut member_en,
+                                                                );
+                                                            });
+                                                        });
+                                                        if member_en != member_overrides.enabled(m) {
+                                                            member_overrides.set(m, member_en);
+                                                            ctx.needs_save = true;
+                                                        }
+                                                    },
+                                                );
+                                                if dnd_res.final_update().is_some() {
+                                                    ctx.group_dnd_updates
+                                                        .push((gname.clone(), dnd_res));
+                                                }
+                                            } else {
+                                                for (index, m) in group_data.mods.iter_mut().enumerate() {
+                                                    let row_id = egui::Id::new((
+                                                        "grp_mod",
+                                                        active_game,
+                                                        &gname,
+                                                        m.effective_member_key(),
+                                                    ));
+                                                    let member_cache =
+                                                        grp_cache.and_then(|gc| gc.rows.get(index));
+                                                    let mut member_en = member_overrides.enabled(m);
+                                                    run_row_ui(ui, row_id, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            if let Some(color) = tint {
+                                                                let (rect, _) =
+                                                                    ui.allocate_exact_size(
+                                                                        Vec2::new(3.0, 16.0),
+                                                                        egui::Sense::hover(),
+                                                                    );
+                                                                ui.painter().rect_filled(
+                                                                    rect,
+                                                                    egui::Rounding::same(1.0),
+                                                                    color.linear_multiply(0.75),
+                                                                );
+                                                            }
+                                                            let h_resp = ui
+                                                                .push_id(
+                                                                    row_id.with("handle_ui"),
+                                                                    |ui| ui.label("\u{2630}"),
+                                                                )
+                                                                .inner;
+                                                            if h_resp.contains_pointer() {
+                                                                hovered_handle_this_frame.set(true);
+                                                                ui.output_mut(|o| {
+                                                                    o.cursor_icon =
+                                                                        egui::CursorIcon::Grab
+                                                                });
+                                                            }
+                                                            ui_mod(
+                                                                ctx,
+                                                                ui,
+                                                                Some(&gname),
+                                                                index,
+                                                                member_cache,
+                                                                m,
+                                                                &mut member_en,
+                                                            );
+                                                        });
+                                                    });
+                                                    if member_en != member_overrides.enabled(m) {
+                                                        member_overrides.set(m, member_en);
+                                                        ctx.needs_save = true;
+                                                    }
+                                                }
+                                            }
+                                            if group_data.mods.is_empty() {
+                                                ui.label(
+                                                    RichText::new("Empty group — drag or move mods here")
+                                                        .small()
+                                                        .color(Color32::GRAY),
+                                                );
+                                            }
+                                        }
+                                    });
+                                    if has_file_drop_hover
+                                        && ui.rect_contains_pointer(body_resp.response.rect)
+                                    {
+                                        *hovered_drop_group_cell.borrow_mut() = Some(gname.clone());
+                                    }
                                 }
                             });
                         }
                     }
                 };
 
-            if let Some(sorting_config) = sorting_config {
-                let comp = sort_mods(sorting_config);
+            if let Some(visible_indices) = &cache.sorted_visible_indices {
                 let mut shown_any = false;
-                profile
-                    .mods
-                    .iter_mut()
-                    .map(|m| {
-                        // fetch ModInfo up front because doing it in the comparator is slow
-                        let ModOrGroup::Individual(mc) = m else {
-                            unimplemented!("Item is not Individual \n{:?}", m);
-                        };
-                        let info = self.state.store.get_mod_info(&mc.spec);
-                        (m, info)
-                    })
-                    .enumerate()
-                    .filter(|(_, (_, info))| tag_filter.matches(info.as_ref()))
-                    .sorted_by(|a, b| comp((a.1 .0, a.1 .1.as_ref()), (b.1 .0, b.1 .1.as_ref())))
-                    .enumerate()
-                    .for_each(|(visual_index, (store_index, item))| {
-                        shown_any = true;
-                        let mut frame = egui::Frame::none();
-                        if visual_index % 2 == 1 {
-                            frame.fill = ui.visuals().faint_bg_color
+                let clip = ui.clip_rect();
+                for (visual_index, &store_index) in visible_indices.iter().enumerate() {
+                    let Some(item) = profile.mods.get_mut(store_index) else {
+                        continue;
+                    };
+                    shown_any = true;
+                    if can_virtualize_rows {
+                        if let (ModOrGroup::Individual(mc), Some(row_h)) =
+                            (&*item, measured_row_height.get())
+                        {
+                            let next_y = ui.cursor().top();
+                            if next_y + row_h + 8.0 < clip.top() || next_y - 8.0 > clip.bottom() {
+                                if need_visible_ids {
+                                    visible_ids_collected.borrow_mut().push(mc.id.clone());
+                                }
+                                ui.allocate_exact_size(
+                                    Vec2::new(1.0, row_h),
+                                    egui::Sense::hover(),
+                                );
+                                continue;
+                            }
                         }
+                    }
+                    let row_id = egui::Id::new(("top_mod", active_game, item.ui_id()));
+                    let is_individual = matches!(item, ModOrGroup::Individual(_));
+                    let mut frame = egui::Frame::none();
+                    if visual_index % 2 == 1 {
+                        frame.fill = ui.visuals().faint_bg_color;
+                    }
+                    let frame_resp = run_row_ui(ui, row_id, |ui| {
                         frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui_item(&mut ctx, ui, item.0, store_index);
+                                ui_item(&mut ctx, ui, item, store_index);
                             });
-                        });
-                    });
-                if tag_filter.is_active() && !shown_any {
+                        })
+                    })
+                    .inner;
+                    if is_individual && measured_row_height.get().is_none() {
+                        measured_row_height.set(Some(frame_resp.response.rect.height()));
+                    }
+                }
+                if tag_filter_active && !shown_any {
                     ui.label(
                         egui::RichText::new("No mods match the active tag filters.")
                             .color(Color32::GRAY),
                     );
                 }
-            } else if tag_filter.is_active() {
+            } else if tag_filter_active {
                 let mut visual_index = 0usize;
+                let clip = ui.clip_rect();
                 for (store_index, item) in profile.mods.iter_mut().enumerate() {
-                    let is_match = match item {
-                        ModOrGroup::Individual(mc) => {
-                            let info = self.state.store.get_mod_info(&mc.spec);
-                            tag_filter.matches(info.as_ref())
-                        }
-                        ModOrGroup::Group { group_name, .. } => {
-                            groups_matching_filter.contains(group_name)
-                        }
+                    let is_match = match cache.top_entries.get(store_index) {
+                        Some(CachedTopEntry::Individual(r)) => r.matches_tag_filter,
+                        Some(CachedTopEntry::Group(g)) => g.matches_tag_filter,
+                        None => false,
                     };
                     if !is_match {
                         continue;
                     }
+                    let cur_visual = visual_index;
+                    visual_index += 1;
+                    if can_virtualize_rows {
+                        if let (ModOrGroup::Individual(mc), Some(row_h)) =
+                            (&*item, measured_row_height.get())
+                        {
+                            let next_y = ui.cursor().top();
+                            if next_y + row_h + 8.0 < clip.top() || next_y - 8.0 > clip.bottom() {
+                                if need_visible_ids {
+                                    visible_ids_collected.borrow_mut().push(mc.id.clone());
+                                }
+                                ui.allocate_exact_size(
+                                    Vec2::new(1.0, row_h),
+                                    egui::Sense::hover(),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let row_id = egui::Id::new(("top_mod", active_game, item.ui_id()));
+                    let is_individual = matches!(item, ModOrGroup::Individual(_));
                     let mut frame = egui::Frame::none();
-                    if visual_index % 2 == 1 {
+                    if cur_visual % 2 == 1 {
                         frame.fill = ui.visuals().faint_bg_color;
                     }
-                    visual_index += 1;
-                    frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui_item(&mut ctx, ui, item, store_index);
-                        });
-                    });
+                    let frame_resp = run_row_ui(ui, row_id, |ui| {
+                        frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui_item(&mut ctx, ui, item, store_index);
+                            });
+                        })
+                    })
+                    .inner;
+                    if is_individual && measured_row_height.get().is_none() {
+                        measured_row_height.set(Some(frame_resp.response.rect.height()));
+                    }
                 }
                 if visual_index == 0 {
                     ui.label(
@@ -1353,33 +2430,96 @@ impl App {
                             .color(Color32::GRAY),
                     );
                 }
-            } else {
-                let res = egui_dnd::dnd(ui, ui.id())
-                    .with_mouse_config(egui_dnd::DragDropConfig::mouse())
-                    .show(
-                        profile.mods.iter_mut().enumerate(),
-                        |ui, (_index, item), handle, state| {
-                            let mut frame = egui::Frame::none();
-                            if state.dragged {
-                                frame.fill = ui.visuals().extreme_bg_color
-                            } else if state.index % 2 == 1 {
-                                frame.fill = ui.visuals().faint_bg_color
-                            }
+            } else if use_live_dnd {
+                let res = egui_dnd::dnd(
+                    ui,
+                    ui.make_persistent_id(("profile_mods_dnd", active_game, profile_name)),
+                )
+                .with_mouse_config(egui_dnd::DragDropConfig::mouse())
+                .with_swap_animation_time(dnd_anim_time)
+                .with_return_animation_time(0.0)
+                .show(
+                    profile.mods.iter_mut().map(|item| DndModItem {
+                        id: egui::Id::new(("top_mod", active_game, item.ui_id())),
+                        item,
+                    }),
+                    |ui, entry, handle, state| {
+                        let row_id = entry.id;
+                        let is_individual = matches!(entry.item, ModOrGroup::Individual(_));
+                        let mut frame = egui::Frame::none();
+                        if state.dragged {
+                            frame.fill = ui.visuals().extreme_bg_color;
+                        } else if state.index % 2 == 1 {
+                            frame.fill = ui.visuals().faint_bg_color;
+                        }
+                        let frame_resp = run_row_ui(ui, row_id, |ui| {
                             frame.show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     handle.ui(ui, |ui| {
                                         ui.label("\u{2630}");
                                     });
 
-                                    ui_item(&mut ctx, ui, item, state.index);
+                                    ui_item(&mut ctx, ui, entry.item, state.index);
                                 });
-                            });
-                        },
-                    );
+                            })
+                        })
+                        .inner;
+                        if is_individual && measured_row_height.get().is_none() {
+                            measured_row_height.set(Some(frame_resp.response.rect.height()));
+                        }
+                    },
+                );
 
                 if res.final_update().is_some() {
-                    res.update_vec(&mut profile.mods);
-                    ctx.needs_save = true;
+                    ctx.top_dnd_update = Some(res);
+                }
+            } else {
+                let clip = ui.clip_rect();
+                for (store_index, item) in profile.mods.iter_mut().enumerate() {
+                    if can_virtualize_rows {
+                        if let (ModOrGroup::Individual(mc), Some(row_h)) =
+                            (&*item, measured_row_height.get())
+                        {
+                            let next_y = ui.cursor().top();
+                            if next_y + row_h + 8.0 < clip.top() || next_y - 8.0 > clip.bottom() {
+                                if need_visible_ids {
+                                    visible_ids_collected.borrow_mut().push(mc.id.clone());
+                                }
+                                ui.allocate_exact_size(
+                                    Vec2::new(1.0, row_h),
+                                    egui::Sense::hover(),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let row_id = egui::Id::new(("top_mod", active_game, item.ui_id()));
+                    let is_individual = matches!(item, ModOrGroup::Individual(_));
+                    let mut frame = egui::Frame::none();
+                    if store_index % 2 == 1 {
+                        frame.fill = ui.visuals().faint_bg_color;
+                    }
+                    let frame_resp = run_row_ui(ui, row_id, |ui| {
+                        frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let h_resp = ui
+                                    .push_id(row_id.with("handle_ui"), |ui| {
+                                        ui.label("\u{2630}")
+                                    })
+                                    .inner;
+                                if h_resp.contains_pointer() {
+                                    hovered_handle_this_frame.set(true);
+                                    ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
+                                }
+
+                                ui_item(&mut ctx, ui, item, store_index);
+                            });
+                        })
+                    })
+                    .inner;
+                    if is_individual && measured_row_height.get().is_none() {
+                        measured_row_height.set(Some(frame_resp.response.rect.height()));
+                    }
                 }
             }
 
@@ -1437,16 +2577,122 @@ impl App {
             }
         };
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(profile) = profiles.get_mut(profile) {
-                ui_profile(ui, profile);
-            } else {
-                ui.label("No such profile");
+        egui::ScrollArea::vertical()
+            .id_source(("profile_mods_scroll", active_game, profile))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(prof) = profiles.get_mut(profile) {
+                    ui_profile(ui, profile, prof);
+                } else {
+                    ui.label("No such profile");
+                }
+            });
+
+        self.profile_render_state.hovered_any_handle = hovered_handle_this_frame.get();
+        self.profile_render_state.mod_row_height = measured_row_height.get();
+        self.profile_ui_cache = Some(cache);
+
+        if has_file_drop_hover || need_visible_ids {
+            ui.ctx().data_mut(|d| {
+                if has_file_drop_hover {
+                    d.insert_temp(
+                        egui::Id::new("hovered_drop_group"),
+                        hovered_drop_group_cell.into_inner(),
+                    );
+                }
+                if need_visible_ids {
+                    d.insert_temp(
+                        egui::Id::new("visible_mod_ids"),
+                        visible_ids_collected.into_inner(),
+                    );
+                }
+            });
+        }
+
+        if ctx.top_dnd_update.is_some() || !ctx.group_dnd_updates.is_empty() {
+            self.record_undo_snapshot_for(active_game);
+            let md = self.state.mod_data_for_mut(active_game);
+            if let Some(res) = ctx.top_dnd_update {
+                if let Some(prof) = md.profiles.get_mut(profile) {
+                    res.update_vec(&mut prof.mods);
+                }
             }
-        });
+            for (gname, dnd_res) in ctx.group_dnd_updates {
+                if let Some(grp) = md.groups.get_mut(&gname) {
+                    dnd_res.update_vec(&mut grp.mods);
+                }
+            }
+            ctx.needs_save = true;
+        }
 
         if let Some(index) = ctx.btn_remove {
             self.pending_delete = Some(index);
+        }
+
+        if let Some((row_idx, target_group)) = ctx.move_to_group {
+            self.record_undo_snapshot_for(active_game);
+            let md = self.state.mod_data_for_mut(active_game);
+            let active = md.active_profile.clone();
+            if let Some(prof) = md.profiles.get_mut(&active) {
+                if row_idx < prof.mods.len() {
+                    if let ModOrGroup::Individual(mut mc) = prof.mods.remove(row_idx) {
+                        mc.member_id = Some(new_id());
+                        if let Some(group) = md.groups.get_mut(&target_group) {
+                            group.mods.push(mc);
+                        }
+                    }
+                }
+            }
+            ctx.needs_save = true;
+        }
+
+        if let Some((group_name, member_idx)) = ctx.move_out_of_group {
+            self.record_undo_snapshot_for(active_game);
+            let md = self.state.mod_data_for_mut(active_game);
+            let active = md.active_profile.clone();
+            if let Some(group) = md.groups.get_mut(&group_name) {
+                if member_idx < group.mods.len() {
+                    let mut mc = group.mods.remove(member_idx);
+                    mc.id = new_id();
+                    mc.member_id = None;
+                    if let Some(prof) = md.profiles.get_mut(&active) {
+                        prof.mods.insert(0, ModOrGroup::Individual(mc));
+                    }
+                }
+            }
+            ctx.needs_save = true;
+        }
+
+        match ctx.group_action {
+            GroupMenuAction::None => {}
+            GroupMenuAction::AddFilesToGroup(gname) => {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Mods", &["pak", "zip", "dll", "lua"])
+                    .pick_files()
+                {
+                    let relocated = self.maybe_relocate_paths(files);
+                    let specs = relocated
+                        .into_iter()
+                        .map(|p| ModSpecification::new(p.to_string_lossy().to_string()))
+                        .collect();
+                    message::ResolveMods::send_into_group(self, ui.ctx(), specs, false, Some(gname));
+                }
+            }
+            other => {
+                self.record_undo_snapshot_for(active_game);
+                let md = self.state.mod_data_for_mut(active_game);
+                if let Some(res) = group_management::apply_group_action(md, other, &local_mods_dir) {
+                    match res {
+                        Ok(msg) => {
+                            self.last_action = Some(LastAction::success(msg));
+                            ctx.needs_save = true;
+                        }
+                        Err(e) => {
+                            self.last_action = Some(LastAction::failure(e));
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(add_deps) = ctx.add_deps {
@@ -1456,7 +2702,8 @@ impl App {
         self.scroll_to_match = ctx.scroll_to_match;
 
         if ctx.needs_save {
-            self.state.mod_data.save().unwrap();
+            let _ = self.state.mod_data_for_mut(active_game).save();
+            self.installation_tracker.mark_dirty();
         }
     }
 
@@ -1603,216 +2850,95 @@ impl App {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
-        if let Some(window) = &mut self.settings_window {
-            let mut open = true;
-            let mut try_save = false;
-
-            egui::Window::new("Settings")
-                .open(&mut open)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    egui::Grid::new("grid").num_columns(2).show(ui, |ui| {
-                        ui.heading("Game Data");
-                        ui.end_row();
-
-                        let mut job = LayoutJob::default();
-                        job.append(
-                            "pak directory:",
-                            0.0,
-                            TextFormat {
-                                color: ui.visuals().text_color(),
-                                underline: Stroke::new(1.0, ui.visuals().text_color()),
-                                ..Default::default()
-                            },
-                        );
-                        ui.label(job)
-                            .on_hover_cursor(egui::CursorIcon::Help)
-                            .on_hover_text("Path to \"FSD-WindowsNoEditor.pak\" or \"FSD-WinGDK.pak\" located inside the Deep Rock Galactic installation directory under \"/FSD/Content/Paks\"");
-                        ui.horizontal(|ui| {
-                            let res = ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut window.drg_pak_path
-                                )
-                                .desired_width(300.0),
-                            );
-                            if res.changed() {
-                                window.drg_pak_path_err = None;
-                            }
-                            if is_committed(&res) {
-                                try_save = true;
-                            }
-                            if ui.button("Browse...").clicked() {
-                                if let Some(fsd_pak) = rfd::FileDialog::new()
-                                    .add_filter("DRG pak", &["pak"])
-                                    .pick_file()
-                                {
-                                    window.drg_pak_path = fsd_pak.to_string_lossy().to_string();
-                                    window.drg_pak_path_err = None;
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.add_space(1.);
-                        ui.end_row();
-
-                        ui.heading("App Data");
-                        ui.end_row();
-
-                        let config_dir = &self.state.dirs.config_dir;
-                        ui.label("Config directory:");
-                        if ui.link(config_dir.display().to_string()).clicked() {
-                            opener::open(config_dir).ok();
+        let mut mark_dirty = false;
+        let action = settings_window::show(
+            &mut self.settings_window,
+            &mut self.state,
+            &self.default_visuals,
+            ctx,
+            &mut || {
+                mark_dirty = true;
+            },
+        );
+        if mark_dirty {
+            self.installation_tracker.mark_dirty();
+        }
+        match action {
+            SettingsAction::None => {}
+            SettingsAction::OpenModioToken => self.open_modio_token_prompt(),
+            SettingsAction::OpenBitfix => {
+                if let Some(pak) = &self.state.config.drg_pak_path {
+                    if let Ok(install) = mint_lib::DRGInstallation::from_pak_path(pak) {
+                        if crate::bitfix::discover_external_bitfix_scripts(
+                            &install,
+                            &mut self.state.mod_data,
+                        ) > 0
+                        {
+                            let _ = self.state.mod_data.save();
                         }
-                        ui.end_row();
-
-                        let cache_dir = &self.state.dirs.cache_dir;
-                        ui.label("Cache directory:");
-                        if ui.link(cache_dir.display().to_string()).clicked() {
-                            opener::open(cache_dir).ok();
-                        }
-                        ui.end_row();
-
-                        let data_dir = &self.state.dirs.data_dir;
-                        ui.label("Data directory:");
-                        if ui.link(data_dir.display().to_string()).clicked() {
-                            opener::open(data_dir).ok();
-                        }
-                        ui.end_row();
-
-                        ui.add_space(1.);
-                        ui.end_row();
-
-                        ui.heading("App Behavior");
-                        ui.end_row();
-
-                        ui.label("Enable MODDED Tag:");
-                        ui.horizontal(|ui| {
-                            let config = &mut self.state.config;
-                            if ui
-                                .add(toggle_switch(&mut config.enable_modded_tag))
-                                .changed()
-                            {
-                                config.save().unwrap();
-                            }
-                            ui.small("Reintegrate mods and restart the game to apply.");
-                        });
-                        ui.end_row();
-
-                        ui.label("Confirm delete:");
-                        ui.horizontal(|ui| {
-                            let config = &mut self.state.config;
-                            if ui
-                                .add(toggle_switch(&mut config.confirm_deletion))
-                                .changed()
-                            {
-                                config.save().unwrap();
-                            }
-                        });
-                        ui.end_row();
-
-                        let mut job = LayoutJob::default();
-                        job.append(
-                            "Show release notes:",
-                            0.0,
-                            TextFormat {
-                                color: ui.visuals().text_color(),
-                                underline: Stroke::new(1.0, ui.visuals().text_color()),
-                                ..Default::default()
-                            },
-                        );
-                        ui.label(job)
-                            .on_hover_cursor(egui::CursorIcon::Help)
-                            .on_hover_text("Show changelog and update notification when a new version of mint-notag-plus is available");
-                        ui.horizontal(|ui| {
-                            let config = &mut self.state.config;
-                            if ui
-                                .add(toggle_switch(&mut config.show_changelog))
-                                .changed()
-                            {
-                                self.show_update_time = None;
-                                config.save().unwrap();
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.add_space(1.);
-                        ui.end_row();
-
-                        ui.heading("UI Theme");
-                        ui.end_row();
-
-                        ui.label("Color scheme:");
-                        ui.horizontal(|ui| {
-                            ui.horizontal(|ui| {
-                                let config = &mut self.state.config;
-
-                                egui::ComboBox::from_label("")
-                                    .selected_text(
-                                        {
-                                            match config.gui_theme {
-                                                Some(GuiTheme::Light) => "Light",
-                                                Some(GuiTheme::Dark) => "Dark",
-                                                None => "System",
-                                            }
-                                        }
-                                        .to_string(),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        let changed =
-                                            ui.selectable_value(&mut config.gui_theme, Some(GuiTheme::Light), "Light").changed() ||
-                                            ui.selectable_value(&mut config.gui_theme, Some(GuiTheme::Dark), "Dark").changed() ||
-                                            ui.selectable_value(&mut config.gui_theme, None, "System").changed();
-                                        if changed {
-                                            ctx.set_visuals(config.gui_theme.map(GuiTheme::visuals).unwrap_or_else(|| self.default_visuals.clone()));
-                                            config.save().unwrap();
-                                        }
-                                    });
-                            });
-                        });
-                        ui.end_row();
-
-                        ui.add_space(1.);
-                        ui.end_row();
-
-                        ui.heading("Mod Providers");
-                        ui.end_row();
-
-                        for provider_factory in ModStore::get_provider_factories() {
-                            ui.label(provider_factory.id);
-                            if ui.add_enabled(!provider_factory.parameters.is_empty(), egui::Button::new("\u{2699}"))
-                                    .on_hover_text(format!("Open \"{}\" settings", provider_factory.id))
-                                    .clicked() {
-                                self.window_provider_parameters = Some(
-                                    WindowProviderParameters::new(provider_factory, &self.state),
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
-                        if ui.add_enabled(window.drg_pak_path_err.is_none(), egui::Button::new("Save")).clicked() {
-                            try_save = true;
-                        }
-                        if let Some(error) = &window.drg_pak_path_err {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
-                        }
-                    });
-
-                });
-            if try_save {
-                if let Err(e) = is_drg_pak(&window.drg_pak_path).context("Selected pak path is not valid") {
-                    window.drg_pak_path_err = Some(e.to_string());
-                } else {
-                    self.state.config.drg_pak_path = Some(PathBuf::from(
-                        self.settings_window.take().unwrap().drg_pak_path,
-                    ));
-                    self.state.config.save().unwrap();
+                    }
                 }
-            } else if !open {
-                self.settings_window = None;
+                self.bitfix_window = Some(BitfixWindow::default());
             }
+            SettingsAction::NotifySuccess(msg) => {
+                self.state.store.clear_local_caches();
+                self.last_action = Some(LastAction::success(msg));
+            }
+            SettingsAction::NotifyFailure(msg) => {
+                self.last_action = Some(LastAction::failure(msg));
+            }
+        }
+    }
+
+    fn show_confirm_launch_modal(&mut self, ctx: &egui::Context) {
+        let Some(url) = self.confirm_launch_modal.clone() else {
+            return;
+        };
+        let reasons = self
+            .installation_tracker
+            .status(&self.state)
+            .reasons()
+            .to_vec();
+        let mut apply_and_launch = false;
+        let mut launch_anyway = false;
+        let mut cancel = false;
+
+        let game_label = self.state.active_game().short_label();
+        render_unapplied_launch_modal(
+            ctx,
+            game_label,
+            &reasons,
+            &mut apply_and_launch,
+            &mut launch_anyway,
+            &mut cancel,
+        );
+
+        if apply_and_launch {
+            self.confirm_launch_modal = None;
+            self.pending_launch_after_apply = Some(url);
+            self.start_integration(ctx);
+        } else if launch_anyway {
+            self.confirm_launch_modal = None;
+            let _ = opener::open(&url);
+        } else if cancel {
+            self.confirm_launch_modal = None;
+        }
+    }
+
+    fn show_status_details_modal(&mut self, ctx: &egui::Context) {
+        if !self.status_details_modal {
+            return;
+        }
+        let Some(last_action) = &self.last_action else {
+            self.status_details_modal = false;
+            return;
+        };
+        let (is_err, msg) = match &last_action.status {
+            LastActionStatus::Success(m) => (false, m.as_str()),
+            LastActionStatus::Failure(m) => (true, m.as_str()),
+        };
+        if render_status_details_modal(ctx, is_err, msg) {
+            self.status_details_modal = false;
         }
     }
 
@@ -2581,47 +3707,53 @@ impl App {
 }
 
 
-fn sort_mods(
+fn sort_mods_with_groups(
     config: SortingConfig,
-) -> impl Fn((&ModOrGroup, Option<&ModInfo>), (&ModOrGroup, Option<&ModInfo>)) -> Ordering {
-    move |(a, info_a), (b, info_b)| {
-        if matches!(a, ModOrGroup::Group { .. }) || matches!(b, ModOrGroup::Group { .. }) {
-            unimplemented!("Groups in sorting not implemented");
-        }
-
-        let ModOrGroup::Individual(mc_a) = a else {
-            debug!("Item is not Individual \n{:?}", a);
-            return Ordering::Equal;
+) -> impl Fn(
+    (&ModOrGroup, Option<&ModInfo>, Option<i32>, Option<u64>),
+    (&ModOrGroup, Option<&ModInfo>, Option<i32>, Option<u64>),
+) -> Ordering {
+    move |(a, info_a, prio_a, ts_a), (b, info_b, prio_b, ts_b)| {
+        let enabled_a = match a {
+            ModOrGroup::Individual(mc) => mc.enabled,
+            ModOrGroup::Group { enabled, .. } => *enabled,
         };
-        let ModOrGroup::Individual(mc_b) = b else {
-            debug!("Item is not Individual \n{:?}", b);
-            return Ordering::Equal;
+        let enabled_b = match b {
+            ModOrGroup::Individual(mc) => mc.enabled,
+            ModOrGroup::Group { enabled, .. } => *enabled,
         };
-
-    fn map_cmp<V, M, F>(a: &V, b: &V, map: F) -> Ordering
-        where
-            M: Ord,
-            F: Fn(&V) -> M,
-        {
-            map(a).cmp(&map(b))
-        }
-
-        let name_order = map_cmp(&(mc_a, info_a), &(mc_b, info_b), |(mc, info)| {
-            (info.map(|i| i.name.to_lowercase()), &mc.spec.url)
-        });
-        let provider_order = map_cmp(&info_a, &info_b, |info| info.map(|i| i.provider));
-        let approval_order = map_cmp(&info_a, &info_b, |info| {
-            info.and_then(|i| i.modio_tags.as_ref())
-                .map(|t| t.approval_status)
-        });
-        let required_order = map_cmp(&info_a, &info_b, |info| {
-            info.and_then(|i| i.modio_tags.as_ref())
-                .map(|t| std::cmp::Reverse(t.required_status))
-        });
+        let name_a = match a {
+            ModOrGroup::Individual(mc) => info_a
+                .map(|i| i.name.to_lowercase())
+                .unwrap_or_else(|| mc.spec.url.to_lowercase()),
+            ModOrGroup::Group { group_name, .. } => group_name.to_lowercase(),
+        };
+        let name_b = match b {
+            ModOrGroup::Individual(mc) => info_b
+                .map(|i| i.name.to_lowercase())
+                .unwrap_or_else(|| mc.spec.url.to_lowercase()),
+            ModOrGroup::Group { group_name, .. } => group_name.to_lowercase(),
+        };
+        let name_order = name_a.cmp(&name_b);
+        let provider_order = info_a.map(|i| i.provider).cmp(&info_b.map(|i| i.provider));
+        let approval_order = info_a
+            .and_then(|i| i.modio_tags.as_ref())
+            .map(|t| t.approval_status)
+            .cmp(
+                &info_b
+                    .and_then(|i| i.modio_tags.as_ref())
+                    .map(|t| t.approval_status),
+            );
+        let required_order = info_a
+            .and_then(|i| i.modio_tags.as_ref())
+            .map(|t| std::cmp::Reverse(t.required_status))
+            .cmp(
+                &info_b
+                    .and_then(|i| i.modio_tags.as_ref())
+                    .map(|t| std::cmp::Reverse(t.required_status)),
+            );
 
         if config.sort_category == SortBy::LastUpdated {
-            let ts_a = info_a.and_then(|i| i.last_updated);
-            let ts_b = info_b.and_then(|i| i.last_updated);
             let order = match (ts_a, ts_b) {
                 (Some(a), Some(b)) => {
                     if config.is_ascending {
@@ -2638,9 +3770,9 @@ fn sort_mods(
         }
 
         let mut order = match config.sort_category {
-            SortBy::Enabled => mc_b.enabled.cmp(&mc_a.enabled),
+            SortBy::Enabled => enabled_b.cmp(&enabled_a),
             SortBy::Name => name_order,
-            SortBy::Priority => mc_a.priority.cmp(&mc_b.priority),
+            SortBy::Priority => prio_a.unwrap_or(0).cmp(&prio_b.unwrap_or(0)),
             SortBy::Provider => provider_order,
             SortBy::RequiredStatus => required_order,
             SortBy::ApprovalCategory => approval_order,
@@ -2654,6 +3786,122 @@ fn sort_mods(
             order = order.then(name_order);
         }
         order
+    }
+}
+
+fn sort_mods(
+    config: SortingConfig,
+) -> impl Fn((&ModOrGroup, Option<&ModInfo>), (&ModOrGroup, Option<&ModInfo>)) -> Ordering {
+    let inner = sort_mods_with_groups(config);
+    move |(a, info_a), (b, info_b)| {
+        let prio_a = match a {
+            ModOrGroup::Individual(mc) => Some(mc.priority),
+            ModOrGroup::Group { .. } => None,
+        };
+        let prio_b = match b {
+            ModOrGroup::Individual(mc) => Some(mc.priority),
+            ModOrGroup::Group { .. } => None,
+        };
+        let ts_a = info_a.and_then(|i| i.last_updated);
+        let ts_b = info_b.and_then(|i| i.last_updated);
+        inner((a, info_a, prio_a, ts_a), (b, info_b, prio_b, ts_b))
+    }
+}
+
+fn render_status_details_modal(ctx: &egui::Context, is_error: bool, message: &str) -> bool {
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 40.0).clamp(200.0, 560.0);
+    let max_h = (screen.height() - 56.0).max(56.0).min(400.0);
+    let scroll_h = (screen.height() - 140.0).max(20.0).min(260.0);
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let title = if is_error {
+        "Error Details"
+    } else {
+        "Status Details"
+    };
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .constrain_to(screen)
+        .default_width(max_w)
+        .max_size([max_w, max_h])
+        .show(ctx, |ui| {
+            ui.set_max_width(max_w - 16.0);
+            egui::ScrollArea::vertical()
+                .id_source("status-details-scroll")
+                .max_height(scroll_h)
+                .show(ui, |ui| {
+                    let color = if is_error {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.add(Label::new(RichText::new(message).color(color)).wrap(true));
+                });
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+                if ui.button("Copy").clicked() {
+                    ui.output_mut(|o| o.copied_text = message.to_string());
+                }
+            });
+        });
+
+    close
+}
+
+fn render_unapplied_launch_modal(
+    ctx: &egui::Context,
+    game_label: &str,
+    reasons: &[String],
+    apply_and_launch: &mut bool,
+    launch_anyway: &mut bool,
+    cancel: &mut bool,
+) {
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 40.0).clamp(200.0, 520.0);
+    let max_h = (screen.height() - 56.0).max(56.0).min(340.0);
+    let scroll_h = (screen.height() - 155.0).max(20.0).min(180.0);
+
+    egui::Window::new("Unapplied Mod Changes")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .constrain_to(screen)
+        .default_width(max_w)
+        .max_size([max_w, max_h])
+        .show(ctx, |ui| {
+            ui.set_max_width(max_w - 16.0);
+            ui.label(format!(
+                "There are unapplied changes for {game_label}:"
+            ));
+            egui::ScrollArea::vertical()
+                .id_source("unapplied-launch-scroll")
+                .max_height(scroll_h)
+                .show(ui, |ui| {
+                    for r in reasons {
+                        ui.add(Label::new(format!("\u{2022} {r}")).wrap(true));
+                    }
+                });
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Apply & Launch").clicked() {
+                    *apply_and_launch = true;
+                }
+                if ui.button("Launch Anyway").clicked() {
+                    *launch_anyway = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    *cancel = true;
+                }
+            });
+        });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *cancel = true;
     }
 }
 
@@ -2685,26 +3933,6 @@ impl WindowProviderParameters {
     }
 }
 
-struct WindowSettings {
-    drg_pak_path: String,
-    drg_pak_path_err: Option<String>,
-}
-
-impl WindowSettings {
-    fn new(state: &State) -> Self {
-        let path = state
-            .config
-            .drg_pak_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        Self {
-            drg_pak_path: path,
-            drg_pak_path_err: None,
-        }
-    }
-}
-
 struct WindowLintReport;
 
 struct WindowLintsToggle;
@@ -2723,6 +3951,12 @@ struct WindowDetailedModInfo {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ctx(ctx);
+    }
+}
+
+impl App {
+    pub(crate) fn update_ctx(&mut self, ctx: &egui::Context) {
         // do some init things that depend on ctx so cannot be done earlier
         if !self.has_run_init {
             self.has_run_init = true;
@@ -2739,9 +3973,7 @@ impl eframe::App for App {
         }
 
         // message handling
-        while let Ok(msg) = self.rx.try_recv() {
-            msg.handle(self);
-        }
+        self.poll_messages_and_reap_tasks();
 
         // begin draw
 
@@ -2754,6 +3986,51 @@ impl eframe::App for App {
         self.show_lints_toggle(ctx);
         self.show_lint_report(ctx);
         self.show_confirm_update_mods_window(ctx);
+        self.show_confirm_launch_modal(ctx);
+        self.show_status_details_modal(ctx);
+
+        let mut bitfix_dirty = false;
+        bitfix_window::show(
+            &mut self.bitfix_window,
+            &mut self.state,
+            ctx,
+            &mut || {
+                bitfix_dirty = true;
+            },
+        );
+        if bitfix_dirty {
+            self.installation_tracker.mark_dirty();
+        }
+
+        if let FolderImportAction::Import(paths) =
+            folder_import::show(&mut self.folder_import_modal, &mut self.state, ctx)
+        {
+            let relocated = self.maybe_relocate_paths(paths);
+            let specs = relocated
+                .into_iter()
+                .map(|p| ModSpecification::new(p.to_string_lossy().to_string()))
+                .collect();
+            message::ResolveMods::send(self, ctx, specs, false);
+        }
+
+        let active_game_for_paste = self.state.active_game();
+        let mut snap_for_paste: Option<ModData> = None;
+        if let Some(imported_name) = profile_management::show_paste_import_modal(
+            &mut self.management_ui.paste_import_modal,
+            self.state.mod_data_for_mut(active_game_for_paste),
+            ctx,
+            &mut |md| snap_for_paste = Some(md.clone()),
+        ) {
+            if let Some(snap) = snap_for_paste {
+                self.edit_history
+                    .record_snapshot(active_game_for_paste, &snap);
+            }
+            let _ = self.state.mod_data_for_mut(active_game_for_paste).save();
+            self.installation_tracker.mark_dirty();
+            self.last_action = Some(LastAction::success(format!(
+                "Imported profile `{imported_name}`"
+            )));
+        }
 
         let modio_ids = self
             .detailed_mod_info_windows
@@ -2765,6 +4042,10 @@ impl eframe::App for App {
             self.show_detailed_mod_info(ctx, modio_id);
         }
 
+        let active_game = self.state.active_game();
+        let has_active_pak = self.state.active_pak_path().is_some();
+        let sync_status = self.installation_tracker.status(&self.state).clone();
+
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
                 ui.add_enabled_ui(
@@ -2774,8 +4055,25 @@ impl eframe::App for App {
                         && self.detailed_mod_info_windows.is_empty()
                         && self.fetch_mod_details_rid.is_empty()
                         && !self.confirm_update_mods_window
-                        && self.state.config.drg_pak_path.is_some(),
+                        && self.confirm_launch_modal.is_none(),
                     |ui| {
+                        let start_label = format!("Start {}", active_game.short_label());
+                        if ui
+                            .button(&start_label)
+                            .on_hover_text(format!("Launch {} via Steam", active_game.display_name()))
+                            .clicked()
+                        {
+                            let url = self.active_game_launch_url();
+                            if sync_status.is_pending() {
+                                self.confirm_launch_modal = Some(url);
+                            } else if let Err(e) = opener::open(&url) {
+                                self.last_action = Some(LastAction::failure(format!(
+                                    "Failed to launch {}: {e}",
+                                    active_game.short_label()
+                                )));
+                            }
+                        }
+
                         if let Some(args) = &self.args {
                             if ui
                                 .button("Launch game")
@@ -2797,21 +4095,32 @@ impl eframe::App for App {
                             }
                         }
 
-                        ui.add_enabled_ui(self.state.config.drg_pak_path.is_some(), |ui| {
+                        ui.add_enabled_ui(has_active_pak, |ui| {
                             let pending_enabled_updates = self.enabled_pending_update_mods().len();
-                            let (button_label, hover_text) = if pending_enabled_updates > 0 {
+                            let (button_label, mut hover_text) = if pending_enabled_updates > 0 {
                                 (
                                     format!("Update mods ({pending_enabled_updates})"),
-                                    "Review pending mod updates, install the DLL hook, and regenerate mod bundle",
+                                    "Review pending mod updates and regenerate mod bundle".to_string(),
                                 )
                             } else {
                                 (
                                     "Apply changes".to_string(),
-                                    "Install the DLL hook inside the game folder and regenerate mod bundle",
+                                    format!("Install mods and loader for {}", active_game.display_name()),
                                 )
                             };
-                            let mut button = ui.button(button_label).on_hover_text(hover_text);
-                            if self.state.config.drg_pak_path.is_none() {
+                            if sync_status.is_pending() {
+                                hover_text.push_str("\n\nPending changes:");
+                                for reason in sync_status.reasons() {
+                                    hover_text.push_str("\n\u{2022} ");
+                                    hover_text.push_str(reason);
+                                }
+                            }
+                            let mut btn_widget = egui::Button::new(button_label);
+                            if sync_status.is_pending() {
+                                btn_widget = btn_widget.stroke(Stroke::new(1.5, colors::AMBER));
+                            }
+                            let mut button = ui.add(btn_widget).on_hover_text(hover_text);
+                            if !has_active_pak {
                                 button = button
                                     .on_disabled_hover_text("Game not found. Configure it in the settings menu.");
                             }
@@ -2825,42 +4134,52 @@ impl eframe::App for App {
                             }
                         });
 
-                        ui.add_enabled_ui(self.state.config.drg_pak_path.is_some(), |ui| {
+                        ui.add_enabled_ui(has_active_pak, |ui| {
                             let mut button = ui
-                                .button("Uninstall hook and mods")
-                                .on_hover_text("Remove the DLL hook and mod bundle from the game folder");
-                            if self.state.config.drg_pak_path.is_none() {
+                                .button("Uninstall")
+                                .on_hover_text(format!("Remove Mint-managed mods and loaders for {}", active_game.display_name()));
+                            if !has_active_pak {
                                 button = button
                                     .on_disabled_hover_text("Game not found. Configure it in the settings menu.");
                             }
                             if button.clicked() {
                                 self.last_action = None;
-                                if let Some(pak_path) = &self.state.config.drg_pak_path {
-                                    let mut mods = HashSet::default();
-                                    let active_profile = self.state.mod_data.active_profile.clone();
-                                    self.state.mod_data.for_each_enabled_mod(
-                                        &active_profile,
-                                        |mc| {
-                                            if let Some(modio_id) = self
-                                                .state
-                                                .store
-                                                .get_mod_info(&mc.spec)
-                                                .and_then(|i| i.modio_id)
-                                            {
-                                                mods.insert(modio_id);
-                                            }
-                                        },
-                                    );
-
-                                    debug!("uninstalling mods: pak_path = {}", pak_path.display());
-                                    self.last_action = Some(match uninstall(pak_path, mods) {
-                                        Ok(()) => LastAction::success(
-                                            "DLL hook and mods removed".to_string(),
-                                        ),
+                                if let Some(pak_path) = self.state.active_pak_path() {
+                                    let res = match active_game {
+                                        GameMode::Drg => {
+                                            let mut mods = HashSet::default();
+                                            let active_profile = self.state.mod_data.active_profile.clone();
+                                            self.state.mod_data.for_each_enabled_mod(
+                                                &active_profile,
+                                                |mc| {
+                                                    if let Some(modio_id) = self
+                                                        .state
+                                                        .store
+                                                        .get_mod_info(&mc.spec)
+                                                        .and_then(|i| i.modio_id)
+                                                    {
+                                                        mods.insert(modio_id);
+                                                    }
+                                                },
+                                            );
+                                            debug!("uninstalling DRG mods: pak_path = {}", pak_path.display());
+                                            uninstall(pak_path, mods)
+                                        }
+                                        GameMode::RogueCore => {
+                                            debug!("uninstalling Rogue Core mods: pak_path = {}", pak_path.display());
+                                            crate::rogue_core::uninstall_rogue_core(pak_path)
+                                        }
+                                    };
+                                    self.last_action = Some(match res {
+                                        Ok(()) => {
+                                            let _ = installation_state::save_uninstalled_snapshot(&self.state, active_game);
+                                            self.installation_tracker.mark_dirty();
+                                            LastAction::success(format!("{} mods and loaders removed", active_game.short_label()))
+                                        }
                                         Err(e) => LastAction::failure(format!(
                                             "Failed to uninstall mods: {e}"
                                         )),
-                                    })
+                                    });
                                 }
                             }
                         });
@@ -2875,8 +4194,14 @@ impl eframe::App for App {
                     },
                 );
                 if self.integrate_rid.is_some() {
-                    if ui.button("Cancel").clicked() {
+                    let can_cancel = self.install_gate.as_ref().map_or(true, |g| g.can_cancel());
+                    let label = if can_cancel { "Cancel" } else { "Committing..." };
+                    if ui
+                        .add_enabled(can_cancel, egui::Button::new(label))
+                        .clicked()
+                    {
                         self.integrate_rid.take().unwrap().handle.abort();
+                        self.install_gate = None;
                     }
                     ui.spinner();
                 }
@@ -2898,7 +4223,7 @@ impl eframe::App for App {
                     .on_hover_text("Open settings")
                     .clicked()
                 {
-                    self.settings_window = Some(WindowSettings::new(&self.state));
+                    self.settings_window = Some(SettingsWindow::new(&self.state));
                 }
                 if ui
                     .button("\u{2139}")
@@ -2928,27 +4253,31 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::left_to_right(Align::TOP), |ui| {
                     if let Some(last_action) = &self.last_action {
-                        let msg = match &last_action.status {
-                            LastActionStatus::Success(msg) => {
-                                ui.label(
-                                    egui::RichText::new(" STATUS ")
-                                        .color(Color32::BLACK)
-                                        .background_color(Color32::LIGHT_GREEN),
-                                );
-                                msg
-                            }
-                            LastActionStatus::Failure(msg) => {
-                                ui.label(
-                                    egui::RichText::new(" STATUS ")
-                                        .color(Color32::BLACK)
-                                        .background_color(Color32::LIGHT_RED),
-                                );
-                                msg
-                            }
+                        let (badge_bg, msg) = match &last_action.status {
+                            LastActionStatus::Success(msg) => (Color32::LIGHT_GREEN, msg),
+                            LastActionStatus::Failure(msg) => (Color32::LIGHT_RED, msg),
                         };
+                        ui.label(
+                            egui::RichText::new(" STATUS ")
+                                .color(Color32::BLACK)
+                                .background_color(badge_bg),
+                        );
 
-                        ui.ctx().request_repaint(); // for continuously updating time
-                        ui.label(format!("({}): {}", last_action.timeago(), msg));
+                        if let Some(delay) = last_action.next_repaint_delay() {
+                            ui.ctx().request_repaint_after(delay);
+                        }
+                        if ui
+                            .add(
+                                Label::new(format!("({}): {}", last_action.timeago(), msg))
+                                    .sense(egui::Sense::click())
+                                    .truncate(true),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to view full status details")
+                            .clicked()
+                        {
+                            self.status_details_modal = true;
+                        }
                     }
                 });
             });
@@ -2958,10 +4287,141 @@ impl eframe::App for App {
                 self.integrate_rid.is_none()
                     && self.update_rid.is_none()
                     && self.lint_rid.is_none()
-                    && !self.confirm_update_mods_window,
+                    && !self.confirm_update_mods_window
+                    && self.confirm_launch_modal.is_none(),
             );
-            // profile selection
+            // Game switcher + Profile & Group Management bar
+            let local_mods_dir = self.state.effective_local_mods_dir();
+            let mut switched_game = false;
+            ui.horizontal(|ui| {
+                let switch_text = format!("Game: {}", active_game.short_label());
+                if ui
+                    .button(RichText::new(switch_text).strong())
+                    .on_hover_text(format!(
+                        "Active game: {}. Click to switch between DRG and DRG: Rogue Core (separate profiles & loaders).",
+                        active_game.display_name()
+                    ))
+                    .clicked()
+                {
+                    let next = active_game.toggle();
+                    self.state.config.active_game = next;
+                    let _ = self.state.config.save();
+                    self.multi_select.clear();
+                    self.pending_delete = None;
+                    self.installation_tracker.mark_dirty();
+                    if next == GameMode::Drg {
+                        if let Some(pak) = &self.state.config.drg_pak_path {
+                            if let Ok(install) = mint_lib::DRGInstallation::from_pak_path(pak) {
+                                if crate::bitfix::discover_external_bitfix_scripts(
+                                    &install,
+                                    &mut self.state.mod_data,
+                                ) > 0
+                                {
+                                    let _ = self.state.mod_data.save();
+                                }
+                            }
+                        }
+                    }
+                    self.last_action = Some(LastAction::success(format!(
+                        "Switched to {}",
+                        next.display_name()
+                    )));
+                    switched_game = true;
+                }
 
+                if !switched_game {
+                    let mut snap_prof: Option<ModData> = None;
+                    let prof_action = profile_management::show_profile_management_popup(
+                        ui,
+                        self.state.mod_data_for_mut(active_game),
+                        &local_mods_dir,
+                        &mut self.management_ui,
+                        &mut |md| snap_prof = Some(md.clone()),
+                    );
+                    if let Some(snap) = snap_prof {
+                        self.edit_history.record_snapshot(active_game, &snap);
+                    }
+                    match prof_action {
+                        ProfileBarAction::None => {}
+                        ProfileBarAction::Mutated { status } => {
+                            let _ = self.state.mod_data_for_mut(active_game).save();
+                            self.installation_tracker.mark_dirty();
+                            self.last_action = Some(LastAction::success(status));
+                        }
+                        ProfileBarAction::Error(e) => {
+                            self.last_action = Some(LastAction::failure(e));
+                        }
+                        ProfileBarAction::CopyEnabledUrls(txt) => {
+                            ui.output_mut(|o| o.copied_text = txt);
+                            self.last_action = Some(LastAction::success("Copied enabled mod URLs".to_string()));
+                        }
+                    }
+
+                    let mut snap_grp: Option<ModData> = None;
+                    let grp_action = profile_management::show_group_management_popup(
+                        ui,
+                        self.state.mod_data_for_mut(active_game),
+                        &local_mods_dir,
+                        &mut self.management_ui,
+                        &mut |md| snap_grp = Some(md.clone()),
+                    );
+                    if let Some(snap) = snap_grp {
+                        self.edit_history.record_snapshot(active_game, &snap);
+                    }
+                    match grp_action {
+                        ProfileBarAction::None => {}
+                        ProfileBarAction::Mutated { status } => {
+                            let _ = self.state.mod_data_for_mut(active_game).save();
+                            self.installation_tracker.mark_dirty();
+                            self.last_action = Some(LastAction::success(status));
+                        }
+                        ProfileBarAction::Error(e) => {
+                            self.last_action = Some(LastAction::failure(e));
+                        }
+                        ProfileBarAction::CopyEnabledUrls(txt) => {
+                            ui.output_mut(|o| o.copied_text = txt);
+                        }
+                    }
+
+                    if active_game == GameMode::Drg
+                        && ui
+                            .button("Bitfix")
+                            .on_hover_text("Manage DRG Steam Bitfix .lua scripts")
+                            .clicked()
+                    {
+                        self.bitfix_window = Some(BitfixWindow::default());
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_redo = self.edit_history.can_redo(active_game);
+                        if ui
+                            .add_enabled(can_redo, Button::new("Redo"))
+                            .on_hover_text("Redo (Ctrl+Y)")
+                            .clicked()
+                        {
+                            self.edit_history
+                                .redo(active_game, self.state.mod_data_for_mut(active_game));
+                            self.installation_tracker.mark_dirty();
+                        }
+                        let can_undo = self.edit_history.can_undo(active_game);
+                        if ui
+                            .add_enabled(can_undo, Button::new("Undo"))
+                            .on_hover_text("Undo (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.edit_history
+                                .undo(active_game, self.state.mod_data_for_mut(active_game));
+                            self.installation_tracker.mark_dirty();
+                        }
+                    });
+                }
+            });
+
+            let active_game = self.state.active_game();
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
             let buttons = |ui: &mut Ui, mod_data: &mut ModData| {
                 if ui
                     .button("\u{1F4CB}")
@@ -2976,37 +4436,27 @@ impl eframe::App for App {
                     let mods = Self::build_mod_string(&mods);
                     ui.output_mut(|o| o.copied_text = mods);
                 }
-                // TODO find better icon, flesh out multiple-view usage, fix GUI locking
-                /*
-                if ui
-                    .button("pop out")
-                    .on_hover_text_at_pointer("Pop out")
-                    .clicked()
-                {
-                    self.open_profiles.insert(mod_data.active_profile.clone());
-                }
-                */
             };
 
-            let active_profile = self.state.mod_data.active_profile.clone();
-            let active_mods = {
-                let mut count = 0;
-                self.state.mod_data.for_each_enabled_mod(&active_profile, |_| {
-                    count += 1;
-                });
-                count
-            };
-            let total_mods = self.state.mod_data.profiles[&active_profile].mods.len();
+            let active_profile = self.state.mod_data_for(active_game).active_profile.clone();
+            self.ensure_profile_ui_cache(ctx, &active_profile, now_secs);
+            let (active_mods, total_mods) = self
+                .profile_ui_cache
+                .as_ref()
+                .map(|c| (c.active_mods_count, c.total_mods_count))
+                .unwrap_or((0, 0));
 
+            let confirm_del = self.state.config.confirm_deletion;
             if named_combobox::ui(
                 ui,
                 "profile",
-                self.state.mod_data.deref_mut().deref_mut(),
+                self.state.mod_data_for_mut(active_game).deref_mut().deref_mut(),
                 Some(buttons),
                 Some((active_mods, total_mods)),
-                self.state.config.confirm_deletion,
+                confirm_del,
             ) {
-                self.state.mod_data.save().unwrap();
+                let _ = self.state.mod_data_for_mut(active_game).save();
+                self.installation_tracker.mark_dirty();
             }
 
             ui.separator();
@@ -3014,6 +4464,26 @@ impl eframe::App for App {
             ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
                 if self.resolve_mod_rid.is_some() {
                     ui.spinner();
+                }
+                if ui
+                    .button("Import .pak/.zip")
+                    .on_hover_text("Scan a folder for local .pak, .zip, .dll, .lua, or unpacked mods")
+                    .clicked()
+                {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        let existing = self.state.all_referenced_urls();
+                        let candidates = folder_import::scan_folder_for_mods(
+                            &folder,
+                            &existing,
+                            &self.state.config.excluded_import_paths,
+                        );
+                        self.folder_import_modal = Some(FolderImportModal {
+                            folder,
+                            candidates,
+                            filter_text: String::new(),
+                            show_excluded: false,
+                        });
+                    }
                 }
                 ui.with_layout(ui.layout().with_main_justify(true), |ui| {
                     // define multiline layouter to be able to show multiple lines in a single line widget
@@ -3042,7 +4512,7 @@ impl eframe::App for App {
             });
             ui.add_space(6.);
 
-            let profile = self.state.mod_data.active_profile.clone();
+            let profile = self.state.mod_data_for(active_game).active_profile.clone();
 
             ui.horizontal(|ui| {
                 ui.label("Sort by: ");
@@ -3105,18 +4575,26 @@ impl eframe::App for App {
 
                 tag_filter_dropdown(ui, "tag_filter_dropdown", &mut self.tag_filter);
 
+                let select_label = if self.multi_select.active {
+                    format!("Select ({})", self.multi_select.count())
+                } else {
+                    "Select".to_string()
+                };
+                if ui.selectable_label(self.multi_select.active, select_label).clicked() {
+                    self.multi_select.toggle_mode();
+                }
+
                 ui.add_space(16.);
-                // TODO: actually implement mod groups.
+                let any_matches = if self.search_string.is_empty() {
+                    true
+                } else {
+                    let lower = self.search_string.to_lowercase();
+                    self.ensure_profile_ui_cache(ctx, &profile, now_secs);
+                    self.profile_ui_cache
+                        .as_ref()
+                        .is_some_and(|c| c.any_search_match(&lower))
+                };
                 let search_string = &mut self.search_string;
-                let lower = search_string.to_lowercase();
-                let any_matches = search_string.is_empty()
-                    || self.state.mod_data.any_mod(&profile, |mc, _| {
-                        let info = self.state.store.get_mod_info(&mc.spec);
-                        self.tag_filter.matches(info.as_ref())
-                            && info
-                                .map(|i| i.name.to_lowercase().contains(&lower))
-                                .unwrap_or(false)
-                    });
 
                 let mut text_edit = egui::TextEdit::singleline(search_string).hint_text("Search");
                 if !any_matches {
@@ -3140,30 +4618,86 @@ impl eframe::App for App {
                     self.focus_search = false;
                 }
             });
+
+            if self.multi_select.active {
+                let count = self.multi_select.count();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{count} selected")).small().strong());
+                    if ui.add_enabled(count > 0, Button::new("Enable").small()).clicked() {
+                        self.record_undo_snapshot_for(active_game);
+                        let sel = self.multi_select.selected_ids.clone();
+                        let md = self.state.mod_data_for_mut(active_game);
+                        let ap = md.active_profile.clone();
+                        md.for_each_mod_mut(&ap, |mc| {
+                            if sel.contains(&mc.id) {
+                                mc.enabled = true;
+                            }
+                        });
+                        let _ = md.save();
+                        self.installation_tracker.mark_dirty();
+                    }
+                    if ui.add_enabled(count > 0, Button::new("Disable").small()).clicked() {
+                        self.record_undo_snapshot_for(active_game);
+                        let sel = self.multi_select.selected_ids.clone();
+                        let md = self.state.mod_data_for_mut(active_game);
+                        let ap = md.active_profile.clone();
+                        md.for_each_mod_mut(&ap, |mc| {
+                            if sel.contains(&mc.id) {
+                                mc.enabled = false;
+                            }
+                        });
+                        let _ = md.save();
+                        self.installation_tracker.mark_dirty();
+                    }
+                    if ui.add_enabled(count > 0, Button::new("Remove").small()).clicked() {
+                        self.record_undo_snapshot_for(active_game);
+                        let sel = self.multi_select.selected_ids.clone();
+                        let md = self.state.mod_data_for_mut(active_game);
+                        let ap = md.active_profile.clone();
+                        if let Some(prof) = md.profiles.get_mut(&ap) {
+                            prof.mods.retain(|m| match m {
+                                ModOrGroup::Individual(mc) => !sel.contains(&mc.id),
+                                ModOrGroup::Group { .. } => true,
+                            });
+                        }
+                        for g in md.groups.values_mut() {
+                            g.mods.retain(|mc| !sel.contains(&mc.id));
+                        }
+                        let _ = md.save();
+                        self.multi_select.clear();
+                        self.installation_tracker.mark_dirty();
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        self.multi_select.clear();
+                    }
+                });
+            }
+
             ui.add_space(4.);
 
             self.ui_profile(ui, &profile);
 
             // must access memory outside of input lock to prevent deadlock
             let is_anything_focused = ctx.memory(|m| m.focused().is_some());
+
+            let mut dropped_paths = Vec::new();
+            let mut paste_text: Option<String> = None;
+            let mut search_char: Option<String> = None;
+            let mut do_undo = false;
+            let mut do_redo = false;
+            let mut do_select_all = false;
+
             ctx.input(|i| {
                 if !i.raw.dropped_files.is_empty()
                     && self.integrate_rid.is_none()
                     && self.update_rid.is_none()
                 {
-                    let mut mods = String::new();
-                    for f in i
+                    dropped_paths = i
                         .raw
                         .dropped_files
                         .iter()
-                        .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy()))
-                    {
-                        mods.push_str(&f);
-                        mods.push('\n');
-                    }
-
-                    self.resolve_mod = mods.trim().to_string();
-                    message::ResolveMods::send(self, ctx, self.parse_mods(), false);
+                        .filter_map(|f| f.path.clone())
+                        .collect();
                 }
                 for e in &i.events {
                     match e {
@@ -3173,26 +4707,73 @@ impl eframe::App for App {
                                 && self.lint_rid.is_none()
                                 && !is_anything_focused
                             {
-                                self.resolve_mod = s.trim().to_string();
-                                message::ResolveMods::send(self, ctx, self.parse_mods(), false);
+                                paste_text = Some(s.trim().to_string());
                             }
                         }
                         egui::Event::Text(text) => {
-                            if !is_anything_focused {
-                                self.search_string = text.to_string();
-                                self.scroll_to_match = true;
-                                self.focus_search = true;
+                            if !is_anything_focused && !i.modifiers.ctrl && !i.modifiers.command {
+                                search_char = Some(text.to_string());
                             }
                         }
-                        egui::Event::Key { key, modifiers, pressed, .. } => {
-                            if key == &egui::Key::Q && *pressed && modifiers.ctrl {
+                        egui::Event::Key { key, modifiers, pressed: true, .. } => {
+                            if *key == egui::Key::Q && modifiers.ctrl {
                                 std::process::exit(0);
+                            } else if !is_anything_focused && modifiers.ctrl && *key == egui::Key::Z {
+                                if modifiers.shift {
+                                    do_redo = true;
+                                } else {
+                                    do_undo = true;
+                                }
+                            } else if !is_anything_focused && modifiers.ctrl && *key == egui::Key::Y {
+                                do_redo = true;
+                            } else if !is_anything_focused && modifiers.ctrl && *key == egui::Key::A {
+                                do_select_all = true;
                             }
                         }
                         _ => {}
                     }
                 }
             });
+
+            if !dropped_paths.is_empty() {
+                let hovered_drop_group: Option<String> = ctx.data_mut(|d| {
+                    let id = egui::Id::new("hovered_drop_group");
+                    let val = d.get_temp::<Option<String>>(id).flatten();
+                    d.remove::<Option<String>>(id);
+                    val
+                });
+                let relocated = self.maybe_relocate_paths(dropped_paths);
+                let specs: Vec<ModSpecification> = relocated
+                    .into_iter()
+                    .map(|p| ModSpecification::new(p.to_string_lossy().to_string()))
+                    .collect();
+                self.resolve_mod = specs.iter().map(|s| s.url.as_str()).join("\n");
+                message::ResolveMods::send_into_group(self, ctx, specs, false, hovered_drop_group);
+            } else if let Some(s) = paste_text {
+                self.resolve_mod = s;
+                message::ResolveMods::send(self, ctx, self.parse_mods(), false);
+            }
+            if let Some(text) = search_char {
+                self.search_string = text;
+                self.scroll_to_match = true;
+                self.focus_search = true;
+            }
+            if do_undo {
+                self.edit_history
+                    .undo(active_game, self.state.mod_data_for_mut(active_game));
+                self.installation_tracker.mark_dirty();
+            }
+            if do_redo {
+                self.edit_history
+                    .redo(active_game, self.state.mod_data_for_mut(active_game));
+                self.installation_tracker.mark_dirty();
+            }
+            if do_select_all {
+                let visible_mod_ids: Vec<String> = ctx
+                    .data(|d| d.get_temp::<Vec<String>>(egui::Id::new("visible_mod_ids")))
+                    .unwrap_or_default();
+                self.multi_select.select_all(&visible_mod_ids);
+            }
         });
     }
 }
@@ -3614,6 +5195,102 @@ fn paint_pending_update_icon(ui: &mut Ui, mod_enabled: bool) {
     response.on_hover_text(hover);
 }
 
+fn run_row_ui<R>(
+    parent_ui: &mut Ui,
+    row_id: egui::Id,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let child_rect = parent_ui.available_rect_before_wrap();
+    let mut row_ui = Ui::new(
+        parent_ui.ctx().clone(),
+        parent_ui.layer_id(),
+        row_id,
+        child_rect,
+        parent_ui.clip_rect(),
+    );
+    row_ui.set_style(parent_ui.style().clone());
+    if !parent_ui.is_enabled() {
+        row_ui.set_enabled(false);
+    }
+    let ret = add_contents(&mut row_ui);
+    let response = parent_ui.allocate_rect(row_ui.min_rect(), egui::Sense::hover());
+    egui::InnerResponse::new(ret, response)
+}
+
+fn paint_disabled_local_version_box(ui: &mut Ui) {
+    let desired_size = Vec2::new(64.0, ui.spacing().interact_size.y);
+    let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let vis = ui.visuals();
+    let wv = &vis.widgets.inactive;
+    let bg_fill = vis.gray_out(wv.weak_bg_fill);
+    let fg_color = vis.gray_out(wv.fg_stroke.color);
+    let stroke = Stroke::new(wv.bg_stroke.width, vis.gray_out(wv.bg_stroke.color));
+
+    ui.painter().rect(rect, wv.rounding, bg_fill, stroke);
+
+    let button_padding = ui.spacing().button_padding;
+    let icon_width = ui.spacing().icon_width;
+    let inner_rect = rect.shrink2(button_padding);
+
+    let galley = egui::WidgetText::from("Local").into_galley(
+        ui,
+        Some(false),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let text_pos = Pos2::new(
+        inner_rect.left(),
+        inner_rect.center().y - 0.5 * galley.size().y,
+    );
+    ui.painter().galley(text_pos, galley, fg_color);
+
+    let icon_rect = egui::Rect::from_center_size(
+        Pos2::new(
+            inner_rect.right() - icon_width * 0.5,
+            inner_rect.center().y,
+        ),
+        Vec2::new(icon_width * 0.7, icon_width * 0.45),
+    );
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            icon_rect.left_top(),
+            icon_rect.right_top(),
+            icon_rect.center_bottom(),
+        ],
+        fg_color,
+        Stroke::NONE,
+    ));
+}
+
+fn add_truncated_mod_link(ui: &mut Ui, job: LayoutJob) -> (egui::Response, bool) {
+    let label = Label::new(job).truncate(true).sense(egui::Sense::click());
+    let (galley_pos, galley, response) = label.layout_in_ui(ui);
+    let was_truncated = galley.elided;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, galley.text()));
+
+    if ui.is_rect_visible(response.rect) {
+        let color = ui.visuals().hyperlink_color;
+        let visuals = ui.style().interact(&response);
+        let underline = if response.hovered() || response.has_focus() {
+            Stroke::new(visuals.fg_stroke.width, color)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().add(
+            egui::epaint::TextShape::new(galley_pos, galley, color).with_underline(underline),
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+
+    (response, was_truncated)
+}
+
 fn render_update_modal(
     ctx: &egui::Context,
     tag_name: &str,
@@ -3759,6 +5436,8 @@ mod tests {
         let spec = ModSpecification::new(url.to_string());
         (
             ModOrGroup::Individual(ModConfig {
+                id: new_id(),
+                member_id: None,
                 spec: spec.clone(),
                 required: false,
                 enabled: true,
@@ -4015,6 +5694,827 @@ mod tests {
                     "modal rect {rect:?} exceeded viewport {size:?} on frame {frame}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_new_modals_fit_within_viewports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_path(tmp.path()).unwrap();
+        let mut state = State::init(dirs).unwrap();
+        let long_msg = (0..40)
+            .map(|i| format!("Detail line {i}: long status diagnostic text explaining mod loader state."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reasons: Vec<String> = (0..25)
+            .map(|i| format!("Reason {i}: pending change description"))
+            .collect();
+
+        for i in 0..30 {
+            state.mod_data.bitfix_scripts.push(ModConfig::new(
+                ModSpecification::new(format!("C:/mods/script_{i}.lua")),
+                false,
+            ));
+        }
+
+        let assert_in_bounds = |name: &str, frame: usize, size: [f32; 2], rect: egui::Rect| {
+            let eps = 1.5;
+            if frame >= 1 {
+                assert!(
+                    rect.left() >= -eps
+                        && rect.right() <= size[0] + eps
+                        && rect.top() >= -eps
+                        && rect.bottom() <= size[1] + eps,
+                    "{name} rect {rect:?} exceeded viewport {size:?} on frame {frame}"
+                );
+            }
+        };
+
+        for size in [[900.0, 600.0], [630.0, 320.0], [630.0, 180.0]] {
+            let raw = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::from(size))),
+                ..Default::default()
+            };
+
+            // SettingsWindow
+            let ctx = egui::Context::default();
+            let mut settings_win = Some(SettingsWindow::new(&state));
+            let visuals = egui::Visuals::dark();
+            for frame in 0..3 {
+                let mut found = None;
+                let out = ctx.run(raw(), |ctx| {
+                    settings_window::show(&mut settings_win, &mut state, &visuals, ctx, &mut || {});
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Settings")));
+                });
+                let _ = out;
+                if let Some(rect) = found {
+                    assert_in_bounds("Settings", frame, size, rect);
+                }
+            }
+
+            // Move Existing Local Mods
+            let ctx = egui::Context::default();
+            let mut settings_consolidate = Some(SettingsWindow::new(&state));
+            settings_consolidate.as_mut().unwrap().consolidate_modal = Some(
+                settings_window::ConsolidateLocalModsModal {
+                    items: (0..20)
+                        .map(|i| crate::state::local_mods::ConsolidationItem {
+                            from: tmp.path().join(format!("ext_{i}.pak")),
+                            file_name: format!("ext_{i}.pak"),
+                            size_bytes: 4096,
+                        })
+                        .collect(),
+                    error: None,
+                },
+            );
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    settings_window::show(
+                        &mut settings_consolidate,
+                        &mut state,
+                        &visuals,
+                        ctx,
+                        &mut || {},
+                    );
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Move Existing Local Mods")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("Move Existing Local Mods", frame, size, rect);
+                }
+            }
+
+            // BitfixWindow
+            let ctx = egui::Context::default();
+            let mut bf = Some(BitfixWindow::default());
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    bitfix_window::show(&mut bf, &mut state, ctx, &mut || {});
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Bitfix Lua Scripts (DRG Steam)")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("BitfixWindow", frame, size, rect);
+                }
+            }
+
+            // FolderImportModal
+            let ctx = egui::Context::default();
+            let mut fim = Some(FolderImportModal {
+                folder: tmp.path().to_path_buf(),
+                candidates: (0..30)
+                    .map(|i| folder_import::ScannedModCandidate {
+                        path: tmp.path().join(format!("mod_{i}.pak")),
+                        display_name: format!("Mod {i}"),
+                        badge: Some("PAK+DLL"),
+                        selected: true,
+                        already_present: false,
+                    })
+                    .collect(),
+                filter_text: String::new(),
+                show_excluded: false,
+            });
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    folder_import::show(&mut fim, &mut state, ctx);
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Import Local Mods (.pak / .zip / .dll / .lua)")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("FolderImportModal", frame, size, rect);
+                }
+            }
+
+            // Excluded Import Paths
+            let prev_excluded = state.config.excluded_import_paths.clone();
+            state.config.excluded_import_paths = (0..20)
+                .map(|i| tmp.path().join(format!("excluded_{i}.pak")))
+                .collect();
+            let ctx = egui::Context::default();
+            let mut fim_excl = Some(FolderImportModal {
+                folder: tmp.path().to_path_buf(),
+                candidates: Vec::new(),
+                filter_text: String::new(),
+                show_excluded: true,
+            });
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    folder_import::show(&mut fim_excl, &mut state, ctx);
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Excluded Import Paths")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("Excluded Import Paths", frame, size, rect);
+                }
+            }
+            state.config.excluded_import_paths = prev_excluded;
+
+            // PasteImportModal
+            let ctx = egui::Context::default();
+            let mut paste = Some(profile_management::PasteImportModal {
+                name_hint: "imported".to_string(),
+                text: long_msg.clone(),
+                error: None,
+            });
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    profile_management::show_paste_import_modal(&mut paste, &mut state.mod_data, ctx, &mut |_| {});
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Import Profile from Text / JSON")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("PasteImportModal", frame, size, rect);
+                }
+            }
+
+            // StatusDetailsModal
+            let ctx = egui::Context::default();
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    render_status_details_modal(ctx, true, &long_msg);
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Error Details")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("StatusDetailsModal", frame, size, rect);
+                }
+            }
+
+            // UnappliedLaunchModal
+            let ctx = egui::Context::default();
+            for frame in 0..3 {
+                let mut found = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    let (mut a, mut b, mut c) = (false, false, false);
+                    render_unapplied_launch_modal(ctx, "DRG", &reasons, &mut a, &mut b, &mut c);
+                    found = ctx.memory(|m| m.area_rect(egui::Id::new("Unapplied Mod Changes")));
+                });
+                if let Some(rect) = found {
+                    assert_in_bounds("UnappliedLaunchModal", frame, size, rect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sort_mods_with_groups_does_not_panic() {
+        let group = ModOrGroup::Group {
+            group_name: "AlphaGroup".to_string(),
+            enabled: true,
+            id: new_id(),
+            member_overrides: Default::default(),
+        };
+        let (ind, info) = mk_mod("ZetaMod", "C:/mods/zeta.pak", Some(100));
+        let comp = sort_mods_with_groups(SortingConfig {
+            sort_category: SortBy::Name,
+            is_ascending: false,
+        });
+        assert_eq!(
+            comp((&group, None, Some(0), Some(200)), (&ind, info.as_ref(), Some(0), Some(100))),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn test_edit_history_undo_redo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mod_data.json");
+        let mut wrapper = crate::state::config::ConfigWrapper::new(
+            path,
+            crate::state::VersionAnnotatedModData::default(),
+        );
+        let mut history = ModEditHistory::default();
+
+        let snap0: ModData = (*wrapper).clone();
+        history.record_snapshot(GameMode::Drg, &snap0);
+        wrapper
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .mods
+            .push(ModOrGroup::Individual(ModConfig::new(
+                ModSpecification::new("C:/mods/one.pak".to_string()),
+                false,
+            )));
+        assert_eq!(wrapper.profiles["default"].mods.len(), 1);
+        assert!(history.undo(GameMode::Drg, &mut wrapper));
+        assert_eq!(wrapper.profiles["default"].mods.len(), 0);
+        assert!(history.redo(GameMode::Drg, &mut wrapper));
+        assert_eq!(wrapper.profiles["default"].mods.len(), 1);
+    }
+
+    #[test]
+    fn test_orphaned_panicked_integrate_task_is_reaped_and_unlocks_ui() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::init(crate::Dirs::from_path(tmp.path()).unwrap()).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let mut request_counter = RequestCounter::default();
+        let rid = request_counter.next();
+        let handle = rt.spawn(async move {
+            panic!("simulated integration panic");
+        });
+        // Wait for the panicked task to finish without sending a message on tx.
+        rt.block_on(async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut app = App {
+            default_visuals: Visuals::dark(),
+            args: None,
+            tx,
+            rx,
+            state,
+            resolve_mod: String::new(),
+            resolve_mod_rid: None,
+            integrate_rid: Some(MessageHandle {
+                rid,
+                handle,
+                state: Default::default(),
+            }),
+            update_rid: None,
+            check_updates_rid: None,
+            has_run_init: true,
+            request_counter,
+            window_provider_parameters: None,
+            search_string: String::new(),
+            scroll_to_match: false,
+            focus_search: false,
+            settings_window: None,
+            bitfix_window: None,
+            folder_import_modal: None,
+            management_ui: ManagementUiState::default(),
+            group_ui: GroupUiState::default(),
+            edit_history: ModEditHistory::default(),
+            multi_select: MultiSelectState::default(),
+            installation_tracker: InstallationTracker::default(),
+            install_gate: Some(InstallGate::new()),
+            pending_launch_after_apply: Some("steam://rungameid/548430".to_string()),
+            confirm_launch_modal: None,
+            status_details_modal: false,
+            about_window: None,
+            notes_window: HashMap::default(),
+            folder_texture_handle: None,
+            http_texture_handle: None,
+            modio_texture_handle: None,
+            header_texture_handle: None,
+            last_action: None,
+            available_update: None,
+            show_update_time: None,
+            open_profiles: Default::default(),
+            lint_rid: None,
+            lint_report_window: None,
+            lint_report: None,
+            lints_toggle_window: None,
+            lint_options: LintOptions::default(),
+            update_cmark_cache: Default::default(),
+            pending_delete: None,
+            detailed_mod_info_windows: HashMap::default(),
+            mod_details: HashMap::default(),
+            fetch_mod_details_rid: HashMap::default(),
+            mod_details_thumbnail_texture_handle: HashMap::default(),
+            pending_update_mods: HashSet::default(),
+            confirm_update_mods_window: false,
+            tag_filter: TagFilter::default(),
+            profile_ui_cache: None,
+            profile_render_state: ProfileRenderState::default(),
+        };
+
+        app.poll_messages_and_reap_tasks();
+        assert!(app.integrate_rid.is_none());
+        assert!(app.install_gate.is_none());
+        assert!(app.pending_launch_after_apply.is_none());
+        assert!(matches!(
+            app.last_action.as_ref().map(|a| &a.status),
+            Some(LastActionStatus::Failure(_))
+        ));
+    }
+
+    #[test]
+    fn test_local_mod_kind_cache_and_invalidation() {
+        use crate::providers::file::LocalModKind;
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::init(crate::Dirs::from_path(tmp.path()).unwrap()).unwrap();
+        let zip_path = tmp.path().join("SampleRcMod.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("SampleRcMod.pak", zip::write::FileOptions::default())
+                .unwrap();
+            zw.write_all(b"dummy-pak-bytes").unwrap();
+            zw.finish().unwrap();
+        }
+
+        assert_eq!(
+            state.store.get_local_mod_kind(&zip_path),
+            LocalModKind::Zip {
+                has_pak: true,
+                has_dll: false,
+                has_js: false,
+            }
+        );
+
+        // Removing the file must still hit the in-memory cache without re-reading disk.
+        std::fs::remove_file(&zip_path).unwrap();
+        assert_eq!(
+            state.store.get_local_mod_kind(&zip_path),
+            LocalModKind::Zip {
+                has_pak: true,
+                has_dll: false,
+                has_js: false,
+            }
+        );
+
+        // Invalidating the local caches must re-probe disk and observe Missing.
+        state.store.clear_local_caches();
+        assert_eq!(
+            state.store.get_local_mod_kind(&zip_path),
+            LocalModKind::Missing
+        );
+    }
+
+    #[test]
+    fn test_idle_frames_do_not_spin_continuous_repaint_in_drg_or_rc_mode() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::init(crate::Dirs::from_path(tmp.path()).unwrap()).unwrap();
+        let zip_path = tmp.path().join("RogueCoreMod.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("RogueCoreMod.pak", zip::write::FileOptions::default())
+                .unwrap();
+            zw.write_all(b"dummy-pak-bytes").unwrap();
+            zw.finish().unwrap();
+        }
+        state
+            .rc_mod_data
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .mods
+            .push(ModOrGroup::Individual(ModConfig::new(
+                ModSpecification::new(zip_path.to_string_lossy().to_string()),
+                false,
+            )));
+        let (tx, rx) = mpsc::channel(4);
+
+        let mut app = App {
+            default_visuals: Visuals::dark(),
+            args: None,
+            tx,
+            rx,
+            state,
+            resolve_mod: String::new(),
+            resolve_mod_rid: None,
+            integrate_rid: None,
+            update_rid: None,
+            check_updates_rid: None,
+            has_run_init: true,
+            request_counter: RequestCounter::default(),
+            window_provider_parameters: None,
+            search_string: String::new(),
+            scroll_to_match: false,
+            focus_search: false,
+            settings_window: None,
+            bitfix_window: None,
+            folder_import_modal: None,
+            management_ui: ManagementUiState::default(),
+            group_ui: GroupUiState::default(),
+            edit_history: ModEditHistory::default(),
+            multi_select: MultiSelectState::default(),
+            installation_tracker: InstallationTracker::default(),
+            install_gate: None,
+            pending_launch_after_apply: None,
+            confirm_launch_modal: None,
+            status_details_modal: false,
+            about_window: None,
+            notes_window: HashMap::default(),
+            folder_texture_handle: None,
+            http_texture_handle: None,
+            modio_texture_handle: None,
+            header_texture_handle: None,
+            last_action: Some(LastAction::success("Switched to DRG: Rogue Core".to_string())),
+            available_update: None,
+            show_update_time: None,
+            open_profiles: Default::default(),
+            lint_rid: None,
+            lint_report_window: None,
+            lint_report: None,
+            lints_toggle_window: None,
+            lint_options: LintOptions::default(),
+            update_cmark_cache: Default::default(),
+            pending_delete: None,
+            detailed_mod_info_windows: HashMap::default(),
+            mod_details: HashMap::default(),
+            fetch_mod_details_rid: HashMap::default(),
+            mod_details_thumbnail_texture_handle: HashMap::default(),
+            pending_update_mods: HashSet::default(),
+            confirm_update_mods_window: false,
+            tag_filter: TagFilter::default(),
+            profile_ui_cache: None,
+            profile_render_state: ProfileRenderState::default(),
+        };
+
+        for mode in [GameMode::RogueCore, GameMode::Drg] {
+            app.state.config.active_game = mode;
+            app.installation_tracker.mark_dirty();
+            let ctx = egui::Context::default();
+            // Run initial frame (which kicks off any one-shot async local-mod prefetch).
+            let raw0 = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(900.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw0, |ctx| {
+                app.update_ctx(ctx);
+            });
+            if mode == GameMode::RogueCore {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while app.state.store.peek_local_mod_kind(&zip_path).is_none()
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    app.state.store.peek_local_mod_kind(&zip_path).is_some(),
+                    "async local mod prefetch should populate BlobCache"
+                );
+            }
+            let mut delays = Vec::new();
+            for _frame in 0..5 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    app.update_ctx(ctx);
+                });
+                delays.push(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay);
+            }
+            for (frame, &repaint_after) in delays.iter().enumerate().skip(2) {
+                assert!(
+                    repaint_after >= Duration::from_millis(100),
+                    "mode={mode:?} frame={frame} requested continuous repaint; all delays={delays:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rogue_core_long_zip_rows_and_virtualized_scroll_resize_click() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = State::init(crate::Dirs::from_path(tmp.path()).unwrap()).unwrap();
+
+        let mut rc_zips = Vec::new();
+        for idx in 0..22 {
+            let zip_path = tmp.path().join(format!(
+                "RogueCore Cosmetic Restriction Remover 1.0 165 1 2026-11-22T18-53Z_{idx:02}.zip"
+            ));
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("ModContent_P.pak", zip::write::FileOptions::default())
+                .unwrap();
+            zw.write_all(b"dummy-pak").unwrap();
+            zw.finish().unwrap();
+            state
+                .rc_mod_data
+                .profiles
+                .get_mut("default")
+                .unwrap()
+                .mods
+                .push(ModOrGroup::Individual(ModConfig::new(
+                    ModSpecification::new(zip_path.to_string_lossy().to_string()),
+                    false,
+                )));
+            rc_zips.push(zip_path);
+        }
+
+        for idx in 0..120 {
+            let pak_path = tmp.path().join(format!("DrgSampleMod_{idx:03}.pak"));
+            std::fs::write(&pak_path, b"dummy-drg-pak").unwrap();
+            state
+                .mod_data
+                .profiles
+                .get_mut("default")
+                .unwrap()
+                .mods
+                .push(ModOrGroup::Individual(ModConfig::new(
+                    ModSpecification::new(pak_path.to_string_lossy().to_string()),
+                    false,
+                )));
+        }
+
+        let (tx, rx) = mpsc::channel(4);
+        let mut app = App {
+            default_visuals: Visuals::dark(),
+            args: None,
+            tx,
+            rx,
+            state,
+            resolve_mod: String::new(),
+            resolve_mod_rid: None,
+            integrate_rid: None,
+            update_rid: None,
+            check_updates_rid: None,
+            has_run_init: true,
+            request_counter: RequestCounter::default(),
+            window_provider_parameters: None,
+            search_string: String::new(),
+            scroll_to_match: false,
+            focus_search: false,
+            settings_window: None,
+            bitfix_window: None,
+            folder_import_modal: None,
+            management_ui: ManagementUiState::default(),
+            group_ui: GroupUiState::default(),
+            edit_history: ModEditHistory::default(),
+            multi_select: MultiSelectState::default(),
+            installation_tracker: InstallationTracker::default(),
+            install_gate: None,
+            pending_launch_after_apply: None,
+            confirm_launch_modal: None,
+            status_details_modal: false,
+            about_window: None,
+            notes_window: HashMap::default(),
+            folder_texture_handle: None,
+            http_texture_handle: None,
+            modio_texture_handle: None,
+            header_texture_handle: None,
+            last_action: Some(LastAction::success("Switched".to_string())),
+            available_update: None,
+            show_update_time: None,
+            open_profiles: Default::default(),
+            lint_rid: None,
+            lint_report_window: None,
+            lint_report: None,
+            lints_toggle_window: None,
+            lint_options: LintOptions::default(),
+            update_cmark_cache: Default::default(),
+            pending_delete: None,
+            detailed_mod_info_windows: HashMap::default(),
+            mod_details: HashMap::default(),
+            fetch_mod_details_rid: HashMap::default(),
+            mod_details_thumbnail_texture_handle: HashMap::default(),
+            pending_update_mods: HashSet::default(),
+            confirm_update_mods_window: false,
+            tag_filter: TagFilter::default(),
+            profile_ui_cache: None,
+            profile_render_state: ProfileRenderState::default(),
+        };
+
+        let ctx = egui::Context::default();
+        App::set_custom_fonts(&ctx);
+        ctx.set_visuals(Visuals::dark());
+
+        // 1. RogueCore mode: async prefetch resolves [ZIP] badges and truncates long links cleanly across viewports.
+        app.state.config.active_game = GameMode::RogueCore;
+        app.installation_tracker.mark_dirty();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(900.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.update_ctx(ctx),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rc_zips
+            .iter()
+            .any(|p| app.state.store.peek_local_mod_kind(p).is_none())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            rc_zips
+                .iter()
+                .all(|p| app.state.store.peek_local_mod_kind(p).is_some()),
+            "all Rogue Core .zip badges should be prefetched asynchronously"
+        );
+
+        for [width, height] in [[900.0f32, 600.0], [760.0, 500.0], [630.0, 320.0]] {
+            let mut out = None;
+            for sub in 0..3 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(width, height),
+                        )),
+                        time: Some(1.0 + width as f64 * 0.01 + sub as f64 * 0.016),
+                        ..Default::default()
+                    },
+                    |ctx| app.update_ctx(ctx),
+                ));
+            }
+            let out = out.unwrap();
+            let mut seen_zip_rows = 0usize;
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &cs.shape {
+                    let txt = ts.galley.text();
+                    if txt.contains("RogueCore Cosmetic Restriction Remover") {
+                        seen_zip_rows += 1;
+                        assert_eq!(
+                            ts.galley.rows.len(),
+                            1,
+                            "mod link wrapped onto multiple rows at [{width}, {height}]: {txt}"
+                        );
+                        assert!(
+                            ts.pos.x + ts.galley.size().x <= width + 1.0,
+                            "mod link overflowed viewport width {width} (right={}): {txt}",
+                            ts.pos.x + ts.galley.size().x
+                        );
+                    }
+                }
+            }
+            assert!(
+                seen_zip_rows >= 4,
+                "expected visible Rogue Core .zip rows at [{width}, {height}], got {seen_zip_rows}"
+            );
+        }
+
+        // 2. Clicking a row's toggle switch across (!use_live_dnd -> use_live_dnd -> release) preserves widget IDs and toggles enabled state.
+        let out_before = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(900.0, 600.0),
+                )),
+                time: Some(10.0),
+                ..Default::default()
+            },
+            |ctx| app.update_ctx(ctx),
+        );
+        let first_row_y = out_before
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(ts)
+                    if ts.galley.text().contains("RogueCore Cosmetic Restriction Remover") =>
+                {
+                    Some(ts.pos.y + ts.galley.size().y * 0.5)
+                }
+                _ => None,
+            })
+            .expect("first Rogue Core row y");
+        let toggle_pos = out_before
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Circle(c)
+                    if (c.center.y - first_row_y).abs() < 10.0 && c.center.x < 120.0 =>
+                {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .expect("first Rogue Core row toggle switch circle");
+        let was_enabled = match &app.state.rc_mod_data.profiles["default"].mods[0] {
+            ModOrGroup::Individual(mc) => mc.enabled,
+            _ => unreachable!(),
+        };
+        // Hover -> press -> release
+        for (step, events) in [
+            (0, vec![egui::Event::PointerMoved(toggle_pos)]),
+            (
+                1,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            (
+                2,
+                vec![
+                    egui::Event::PointerMoved(toggle_pos),
+                    egui::Event::PointerButton {
+                        pos: toggle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    time: Some(11.0 + step as f64 * 0.016),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update_ctx(ctx),
+            );
+        }
+        let now_enabled = match &app.state.rc_mod_data.profiles["default"].mods[0] {
+            ModOrGroup::Individual(mc) => mc.enabled,
+            _ => unreachable!(),
+        };
+        assert_ne!(
+            was_enabled, now_enabled,
+            "clicking row toggle switch should toggle enabled state seamlessly"
+        );
+
+        // 3. DRG mode with 120 rows: scrolling virtualizes off-screen rows without egui_animation repaint storms.
+        app.state.config.active_game = GameMode::Drg;
+        app.installation_tracker.mark_dirty();
+        for f in 0..8 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(900.0, 600.0),
+                    )),
+                    time: Some(20.0 + f as f64 * 0.016),
+                    events: if (1..=4).contains(&f) {
+                        vec![
+                            egui::Event::PointerMoved(Pos2::new(400.0, 300.0)),
+                            egui::Event::Scroll(Vec2::new(0.0, -60.0)),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                |ctx| app.update_ctx(ctx),
+            );
+            let causes = ctx.repaint_causes();
+            assert!(
+                !causes
+                    .iter()
+                    .any(|c| format!("{c:?}").contains("egui_animation")),
+                "scrolling triggered unexpected egui_animation repaint cause at frame {f}: {causes:?}"
+            );
         }
     }
 }

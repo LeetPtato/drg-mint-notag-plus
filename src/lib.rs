@@ -1,13 +1,19 @@
 #![feature(let_chains)]
 
+pub mod asset_registry;
+pub mod bitfix;
 pub mod error;
 pub mod gui;
 pub mod integrate;
 pub mod mod_lints;
 #[cfg(feature = "oodle")]
 pub mod oodle;
+pub mod packages;
 pub mod providers;
+pub mod rogue_core;
+pub mod runtime_assets;
 pub mod state;
+pub mod ue4ss;
 
 use std::io::{Cursor, Read};
 use std::str::FromStr;
@@ -214,6 +220,7 @@ where
                 integrate::IntegrationErrKind::Generic(e) => match e.downcast::<IntegrationError>()
                 {
                     Ok(IntegrationError::NoProvider { url, factory }) => init(state, url, factory)?,
+                    Ok(e @ IntegrationError::ModioTokenExpired) => return Err(e.into()),
                     Err(e) => {
                         return Err(if let Some(mod_ctxt) = mod_ctxt {
                             e.context(format!("while working with mod `{:?}`", mod_ctxt))
@@ -257,12 +264,14 @@ where
             Ok(mod_paths) => return Ok(mod_paths),
             Err(e) => match e.downcast::<IntegrationError>() {
                 Ok(IntegrationError::NoProvider { url, factory }) => init(state, url, factory)?,
+                Ok(e @ IntegrationError::ModioTokenExpired) => return Err(e.into()),
                 Err(e) => return Err(e),
             },
         }
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn get_pak_from_data(mut data: Box<dyn ReadSeek>) -> Result<Box<dyn ReadSeek>> {
     if let Ok(mut archive) = zip::ZipArchive::new(&mut data) {
         (0..archive.len())
@@ -300,6 +309,22 @@ pub(crate) enum GetAllFilesFromDataError {
     Other(anyhow::Error),
 }
 
+pub(crate) fn is_ue4ss_or_doc_zip_entry(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    norm.starts_with("dll/")
+        || norm.contains("/dll/")
+        || norm.starts_with("js/")
+        || norm.contains("/js/")
+        || file_name.ends_with(".dll")
+        || file_name.ends_with(".js")
+        || file_name.ends_with(".md")
+        || file_name.starts_with("readme")
+        || file_name.starts_with("license")
+        || file_name.contains("license")
+        || file_name == "version"
+}
+
 pub(crate) fn lint_get_all_files_from_data(
     mut data: Box<dyn ReadSeek>,
 ) -> Result<Vec<(PathBuf, PakOrNotPak)>, GetAllFilesFromDataError> {
@@ -309,6 +334,7 @@ pub(crate) fn lint_get_all_files_from_data(
         }
 
         let mut files = Vec::new();
+        let mut has_ue4ss_payload = false;
         for i in 0..archive.len() {
             let mut file = archive
                 .by_index(i)
@@ -316,6 +342,10 @@ pub(crate) fn lint_get_all_files_from_data(
 
             if let Some(p) = file.enclosed_name().map(Path::to_path_buf) {
                 if file.is_file() {
+                    let norm_lower = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                    if norm_lower.ends_with(".dll") || norm_lower.ends_with("js/main.js") {
+                        has_ue4ss_payload = true;
+                    }
                     if p.extension().filter(|e| e == &"pak").is_some() {
                         let mut buf = vec![];
                         file.read_to_end(&mut buf)
@@ -324,7 +354,7 @@ pub(crate) fn lint_get_all_files_from_data(
                             p.to_path_buf(),
                             PakOrNotPak::Pak(Box::new(Cursor::new(buf))),
                         ));
-                    } else {
+                    } else if !is_ue4ss_or_doc_zip_entry(&p) {
                         let mut buf = vec![];
                         file.read_to_end(&mut buf)
                             .map_err(|e| GetAllFilesFromDataError::Other(e.into()))?;
@@ -344,6 +374,9 @@ pub(crate) fn lint_get_all_files_from_data(
             >= 1
         {
             Ok(files)
+        } else if has_ue4ss_payload {
+            // Pure UE4SS DLL/JS mod archive — valid non-PAK mod.
+            Ok(Vec::new())
         } else {
             Err(GetAllFilesFromDataError::OnlyNonPakFiles)
         }

@@ -7,4 +7,6 @@ pub enum IntegrationError {
         url: String,
         factory: &'static crate::providers::ProviderFactory,
     },
+    #[error("mod.io access token expired or invalid (error 11005)")]
+    ModioTokenExpired,
 }

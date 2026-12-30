@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::ops::DerefMut;
+use std::panic::AssertUnwindSafe;
 use std::time::SystemTime;
 use std::{
     collections::{HashMap, HashSet},
@@ -9,21 +10,33 @@ use std::{
 
 use anyhow::{Context, Result};
 use eframe::egui;
+use futures::FutureExt;
 use tokio::{
     sync::mpsc::{self, Sender},
     task::JoinHandle,
 };
 use tracing::{error, info};
 
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+use crate::error::IntegrationError;
 use crate::gui::LastAction;
-use crate::integrate::{IntegrationErr, IntegrationErrKind};
+use crate::integrate::{IntegrateOptions, IntegrationErr, IntegrationErrKind};
 use crate::mod_lints::{LintId, LintReport};
-use crate::state::{ModData_v0_2_0 as ModData, ModOrGroup};
-use crate::{
-    error::IntegrationError,
-    providers::{FetchProgress, ModInfo, ModResolution, ModSpecification, ModStore},
-    state::ModConfig,
-};
+use crate::providers::{FetchProgress, ModInfo, ModResolution, ModSpecification, ModStore};
+use crate::rogue_core::RcIntegrateOptions;
+use crate::runtime_assets::{self, RuntimeAssetKind};
+use crate::state::installation_state::{self, InstallGate};
+use crate::state::{new_id, ModConfig, ModData_v0_2_0 as ModData, ModOrGroup};
+use mint_lib::GameMode;
 
 use super::{
     request_counter::{RequestCounter, RequestID},
@@ -65,6 +78,8 @@ impl Message {
 #[derive(Debug)]
 pub struct ResolveMods {
     rid: RequestID,
+    game: GameMode,
+    target_group: Option<String>,
     specs: Vec<ModSpecification>,
     result: Result<HashMap<ModSpecification, ModInfo>>,
     is_dependency: bool,
@@ -77,20 +92,43 @@ impl ResolveMods {
         specs: Vec<ModSpecification>,
         is_dependency: bool,
     ) {
+        Self::send_into_group(app, ctx, specs, is_dependency, None);
+    }
+
+    pub fn send_into_group(
+        app: &mut App,
+        ctx: &egui::Context,
+        specs: Vec<ModSpecification>,
+        is_dependency: bool,
+        target_group: Option<String>,
+    ) {
         let rid = app.request_counter.next();
         let store = app.state.store.clone();
         let tx = app.tx.clone();
         let ctx = ctx.clone();
+        let game = app.state.active_game();
         let handle = tokio::spawn(async move {
-            let result = store.resolve_mods(&specs, false).await;
+            let result = match AssertUnwindSafe(store.resolve_mods(&specs, false))
+                .catch_unwind()
+                .await
+            {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    error!("mod resolution task panicked: {msg}");
+                    Err(anyhow::anyhow!("Mod resolution panicked: {msg}"))
+                }
+            };
             tx.send(Message::ResolveMods(Self {
                 rid,
+                game,
+                target_group,
                 specs,
                 result,
                 is_dependency,
             }))
             .await
-            .unwrap();
+            .ok();
             ctx.request_repaint();
         });
         app.last_action = None;
@@ -105,19 +143,17 @@ impl ResolveMods {
         if Some(self.rid) == app.resolve_mod_rid.as_ref().map(|r| r.rid) {
             match self.result {
                 Ok(resolved_mods) => {
+                    app.record_undo_snapshot_for(self.game);
                     let primary_mods = self
                         .specs
                         .into_iter()
                         .collect::<HashSet<ModSpecification>>();
+                    let mod_data = app.state.mod_data_for_mut(self.game);
                     for (resolved_spec, info) in resolved_mods {
                         let is_dep = self.is_dependency || !primary_mods.contains(&resolved_spec);
                         let add = if is_dep {
-                            // if mod is a dependency then check if there is a disabled
-                            // mod that satisfies the dependency and enable it. if it
-                            // is not a dependency then assume the user explicitly
-                            // wants to add a specific mod version.
-                            let active_profile = app.state.mod_data.active_profile.clone();
-                            !app.state.mod_data.any_mod_mut(
+                            let active_profile = mod_data.active_profile.clone();
+                            !mod_data.any_mod_mut(
                                 &active_profile,
                                 |mc, mod_group_enabled| {
                                     if mc.spec.satisfies_dependency(&resolved_spec) {
@@ -136,25 +172,48 @@ impl ResolveMods {
                         };
 
                         if add {
+                            if self.game == GameMode::Drg
+                                && crate::bitfix::is_lua_script(std::path::Path::new(&info.spec.url))
+                            {
+                                let url = info.spec.url.clone();
+                                if !mod_data.bitfix_scripts.iter().any(|s| s.spec.url == url) {
+                                    mod_data
+                                        .bitfix_scripts
+                                        .push(ModConfig::new(info.spec.clone(), false));
+                                }
+                                continue;
+                            }
+                            let new_mc = ModConfig {
+                                id: new_id(),
+                                member_id: self.target_group.as_ref().map(|_| new_id()),
+                                spec: info.spec.clone(),
+                                required: info.suggested_require,
+                                enabled: true,
+                                priority: 0,
+                            };
                             let ModData {
                                 active_profile,
                                 profiles,
+                                groups,
                                 ..
-                            } = app.state.mod_data.deref_mut().deref_mut();
-
-                            profiles.get_mut(active_profile).unwrap().mods.insert(
-                                0,
-                                ModOrGroup::Individual(ModConfig {
-                                    spec: info.spec.clone(),
-                                    required: info.suggested_require,
-                                    enabled: true,
-                                    priority: 0,
-                                }),
-                            );
+                            } = mod_data.deref_mut().deref_mut();
+                            if let Some(group_name) = &self.target_group {
+                                if let Some(group) = groups.get_mut(group_name) {
+                                    group.mods.push(new_mc);
+                                    continue;
+                                }
+                            }
+                            profiles
+                                .get_mut(active_profile)
+                                .unwrap()
+                                .mods
+                                .insert(0, ModOrGroup::Individual(new_mc));
                         }
                     }
                     app.resolve_mod.clear();
-                    app.state.mod_data.save().unwrap();
+                    let _ = mod_data.save();
+                    app.state.store.clear_local_caches();
+                    app.installation_tracker.mark_dirty();
                     app.last_action = Some(LastAction::success(
                         "Mods successfully resolved".to_string(),
                     ));
@@ -164,6 +223,12 @@ impl ResolveMods {
                         app.window_provider_parameters =
                             Some(WindowProviderParameters::new(factory, &app.state));
                         app.last_action = Some(LastAction::failure("No provider".to_string()));
+                    }
+                    Ok(IntegrationError::ModioTokenExpired) => {
+                        app.open_modio_token_prompt();
+                        app.last_action = Some(LastAction::failure(
+                            "mod.io token expired (11005) — please enter a fresh token".to_string(),
+                        ));
                     }
                     Err(e) => {
                         error!("{:#?}\n{}", e, e.backtrace());
@@ -179,16 +244,26 @@ impl ResolveMods {
 #[derive(Debug)]
 pub struct Integrate {
     rid: RequestID,
+    game: GameMode,
     result: Result<(), IntegrationErr>,
 }
 
 impl Integrate {
+    #[allow(clippy::too_many_arguments)]
     pub fn send(
         rc: &mut RequestCounter,
+        game: GameMode,
         store: Arc<ModStore>,
+        cache_dir: PathBuf,
         mods: Vec<ModSpecification>,
-        fsd_pak: PathBuf,
+        game_pak: PathBuf,
         enable_modded_tag: bool,
+        ue4ss_enabled: bool,
+        ue4ss_zip_override: Option<PathBuf>,
+        rc_zip_override: Option<PathBuf>,
+        bitfix_enabled: bool,
+        bitfix_scripts: Vec<(String, PathBuf)>,
+        commit_gate: InstallGate,
         tx: Sender<Message>,
         ctx: egui::Context,
     ) -> MessageHandle<HashMap<ModSpecification, SpecFetchProgress>> {
@@ -196,19 +271,45 @@ impl Integrate {
         MessageHandle {
             rid,
             handle: tokio::task::spawn(async move {
-                let res = integrate_async(
+                let res = match AssertUnwindSafe(integrate_async(
+                    game,
                     store,
+                    cache_dir,
                     ctx.clone(),
                     mods,
-                    fsd_pak,
+                    game_pak,
                     enable_modded_tag,
+                    ue4ss_enabled,
+                    ue4ss_zip_override,
+                    rc_zip_override,
+                    bitfix_enabled,
+                    bitfix_scripts,
+                    commit_gate,
                     rid,
                     tx.clone(),
-                )
-                .await;
-                tx.send(Message::Integrate(Integrate { rid, result: res }))
-                    .await
-                    .unwrap();
+                ))
+                .catch_unwind()
+                .await
+                {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        let msg = panic_payload_message(payload);
+                        error!("integration task panicked: {msg}");
+                        Err(IntegrationErr {
+                            mod_ctxt: None,
+                            kind: IntegrationErrKind::Generic(anyhow::anyhow!(
+                                "Integration failed due to an internal panic: {msg}"
+                            )),
+                        })
+                    }
+                };
+                tx.send(Message::Integrate(Integrate {
+                    rid,
+                    game,
+                    result: res,
+                }))
+                .await
+                .ok();
                 ctx.request_repaint();
             }),
             state: Default::default(),
@@ -216,10 +317,19 @@ impl Integrate {
     }
     fn receive(self, app: &mut App) {
         if Some(self.rid) == app.integrate_rid.as_ref().map(|r| r.rid) {
+            app.install_gate = None;
             match self.result {
                 Ok(()) => {
-                    info!("integration complete");
-                    app.last_action = Some(LastAction::success("DLL hook and mod bundle installed".to_string()));
+                    info!("integration complete ({:?})", self.game);
+                    if let Err(e) = installation_state::save_applied_snapshot(&app.state, self.game) {
+                        error!("failed to save installation state: {e:#}");
+                    }
+                    app.installation_tracker.mark_dirty();
+                    let msg = match self.game {
+                        GameMode::Drg => "DRG hook and mod bundle installed",
+                        GameMode::RogueCore => "Rogue Core mod bundle & UE4SS installed",
+                    };
+                    app.last_action = Some(LastAction::success(msg.to_string()));
                 }
                 Err(IntegrationErr { mod_ctxt, kind }) => match kind {
                     IntegrationErrKind::Generic(e) => match e.downcast::<IntegrationError>() {
@@ -228,19 +338,26 @@ impl Integrate {
                                 Some(WindowProviderParameters::new(factory, &app.state));
                             app.last_action = Some(LastAction::failure("No provider".to_string()));
                         }
+                        Ok(IntegrationError::ModioTokenExpired) => {
+                            app.open_modio_token_prompt();
+                            app.last_action = Some(LastAction::failure(
+                                "mod.io token expired (11005) — please enter a fresh token"
+                                    .to_string(),
+                            ));
+                        }
                         Err(e) => {
                             match mod_ctxt {
-                                        Some(mod_ctxt) => error!("error encountered during integration while working with mod `{:?}`\n{:#?}\n{}", mod_ctxt, e, e.backtrace()),
-                                        None => error!("{:#?}\n{}", e, e.backtrace()),
-                                    };
-                            app.last_action = Some(LastAction::failure(e.to_string()));
+                                Some(mod_ctxt) => error!("error encountered during integration while working with mod `{:?}`\n{:#?}\n{}", mod_ctxt, e, e.backtrace()),
+                                None => error!("{:#?}\n{}", e, e.backtrace()),
+                            };
+                            app.last_action = Some(LastAction::failure(format!("{e:#}")));
                         }
                     },
                     IntegrationErrKind::Repak(e) => {
                         match mod_ctxt {
-                                Some(mod_ctxt) => error!("`repak` error encountered during integration while working with mod `{:?}`\n{:#?}", mod_ctxt, e),
-                                None => error!("`repak` error encountered during integration: {:#?}", e),
-                            };
+                            Some(mod_ctxt) => error!("`repak` error encountered during integration while working with mod `{:?}`\n{:#?}", mod_ctxt, e),
+                            None => error!("`repak` error encountered during integration: {:#?}", e),
+                        };
                         #[cfg(feature = "oodle")]
                         let msg = if matches!(e, repak::Error::OodleFailed) {
                             crate::oodle::last_error().unwrap_or_else(|| e.to_string())
@@ -253,9 +370,9 @@ impl Integrate {
                     }
                     IntegrationErrKind::UnrealAsset(e) => {
                         match mod_ctxt {
-                                Some(mod_ctxt) => error!("`unreal_asset` error encountered during integration while working with mod `{:?}`\n{:#?}", mod_ctxt, e),
-                                None => error!("`unreal_asset` error encountered during integration: {:#?}", e),
-                            };
+                            Some(mod_ctxt) => error!("`unreal_asset` error encountered during integration while working with mod `{:?}`\n{:#?}", mod_ctxt, e),
+                            None => error!("`unreal_asset` error encountered during integration: {:#?}", e),
+                        };
                         app.last_action = Some(LastAction::failure(e.to_string()));
                     }
                 },
@@ -264,6 +381,14 @@ impl Integrate {
                 .store
                 .retain_pending_updates(&mut app.pending_update_mods);
             app.integrate_rid = None;
+            if let Some(launch_url) = app.pending_launch_after_apply.take() {
+                if matches!(
+                    app.last_action.as_ref().map(|a| &a.status),
+                    Some(crate::gui::LastActionStatus::Success(_))
+                ) {
+                    let _ = opener::open(launch_url);
+                }
+            }
         }
     }
 }
@@ -296,12 +421,23 @@ impl UpdateCache {
         let rid = app.request_counter.next();
         let tx = app.tx.clone();
         let store = app.state.store.clone();
+        let strict = app.state.config.strict_cache_update;
         let ctx = ctx.clone();
         let handle = tokio::spawn(async move {
-            let res = store.update_cache().await;
+            let res = match AssertUnwindSafe(store.update_cache_with_options(strict))
+                .catch_unwind()
+                .await
+            {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    error!("cache update task panicked: {msg}");
+                    Err(anyhow::anyhow!("Cache update panicked: {msg}"))
+                }
+            };
             tx.send(Message::UpdateCache(UpdateCache { rid, result: res }))
                 .await
-                .unwrap();
+                .ok();
             ctx.request_repaint();
         });
         app.last_action = None;
@@ -317,7 +453,20 @@ impl UpdateCache {
             match self.result {
                 Ok(pending_updates) => {
                     info!("cache update complete");
+                    if app.state.config.archive_unused_on_update {
+                        let urls = app.state.all_referenced_urls();
+                        if let Ok(n) = app
+                            .state
+                            .store
+                            .archive_unused_mods(&urls, &app.state.dirs.data_dir)
+                        {
+                            if n > 0 {
+                                info!("archived {n} unused mod.io cache entries");
+                            }
+                        }
+                    }
                     app.pending_update_mods = pending_updates;
+                    app.installation_tracker.mark_dirty();
                     let count = app.count_active_profile_pending_updates();
                     let msg = match count {
                         0 => "Cache updated (no pending updates)".to_string(),
@@ -327,11 +476,16 @@ impl UpdateCache {
                     app.last_action = Some(LastAction::success(msg));
                 }
                 Err(e) => match e.downcast::<IntegrationError>() {
-                    // TODO make provider initializing more generic
                     Ok(IntegrationError::NoProvider { url: _, factory }) => {
                         app.window_provider_parameters =
                             Some(WindowProviderParameters::new(factory, &app.state));
                         app.last_action = Some(LastAction::failure("No provider".to_string()));
+                    }
+                    Ok(IntegrationError::ModioTokenExpired) => {
+                        app.open_modio_token_prompt();
+                        app.last_action = Some(LastAction::failure(
+                            "mod.io token expired (11005) — please enter a fresh token".to_string(),
+                        ));
                     }
                     Err(e) => {
                         error!("{:#?}\n{}", e, e.backtrace());
@@ -368,12 +522,17 @@ impl CheckUpdates {
         }
 
         let handle = tokio::spawn(async move {
-            tx.send(Message::CheckUpdates(Self {
-                rid,
-                result: req().await,
-            }))
-            .await
-            .unwrap();
+            let result = match AssertUnwindSafe(req()).catch_unwind().await {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    error!("update check task panicked: {msg}");
+                    Err(anyhow::anyhow!("Update check panicked: {msg}"))
+                }
+            };
+            tx.send(Message::CheckUpdates(Self { rid, result }))
+                .await
+                .ok();
             ctx.request_repaint();
         });
         app.check_updates_rid = Some(MessageHandle {
@@ -403,12 +562,21 @@ impl CheckUpdates {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn integrate_async(
+    game: GameMode,
     store: Arc<ModStore>,
+    cache_dir: PathBuf,
     ctx: egui::Context,
     mod_specs: Vec<ModSpecification>,
-    fsd_pak: PathBuf,
+    game_pak: PathBuf,
     enable_modded_tag: bool,
+    ue4ss_enabled: bool,
+    ue4ss_zip_override: Option<PathBuf>,
+    rc_zip_override: Option<PathBuf>,
+    bitfix_enabled: bool,
+    bitfix_scripts: Vec<(String, PathBuf)>,
+    commit_gate: InstallGate,
     rid: RequestID,
     message_tx: Sender<Message>,
 ) -> Result<(), IntegrationErr> {
@@ -440,14 +608,13 @@ async fn integrate_async(
     tokio::spawn(async move {
         while let Some(progress) = rx.recv().await {
             if let Some(spec) = res_map.get(progress.resolution()) {
-                message_tx
+                let _ = message_tx
                     .send(Message::FetchModProgress(FetchModProgress {
                         rid,
                         spec: spec.clone(),
                         progress: progress.into(),
                     }))
-                    .await
-                    .unwrap();
+                    .await;
                 ctx.request_repaint();
             }
         }
@@ -461,18 +628,92 @@ async fn integrate_async(
             kind: IntegrationErrKind::Generic(e),
         })?;
 
-    tokio::task::spawn_blocking(move || {
-        crate::integrate::integrate(
-            fsd_pak,
-            to_integrate.into_iter().zip(paths).collect(),
-            enable_modded_tag,
-        )
-    })
-    .await
-    .map_err(|e| IntegrationErr {
-        mod_ctxt: None,
-        kind: IntegrationErrKind::Generic(e.into()),
-    })??;
+    let mod_pairs: Vec<(ModInfo, PathBuf)> = to_integrate.into_iter().zip(paths).collect();
+
+    match game {
+        GameMode::Drg => {
+            let needs_ue4ss = ue4ss_enabled
+                && mod_pairs.iter().any(|(info, p)| {
+                    crate::ue4ss::inspect_mod_for_ue4ss(&info.name, p)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                });
+            let ue4ss_zip_path = if needs_ue4ss {
+                Some(
+                    runtime_assets::ensure_runtime_asset(
+                        RuntimeAssetKind::Ue4sslZip,
+                        &cache_dir,
+                        ue4ss_zip_override.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| IntegrationErr {
+                        mod_ctxt: None,
+                        kind: IntegrationErrKind::Generic(e),
+                    })?,
+                )
+            } else {
+                None
+            };
+            tokio::task::spawn_blocking(move || {
+                crate::integrate::integrate_with_options(
+                    game_pak,
+                    mod_pairs,
+                    IntegrateOptions {
+                        enable_modded_tag,
+                        ue4ss_enabled,
+                        ue4ss_zip_path,
+                        bitfix_enabled,
+                        bitfix_scripts,
+                        commit_gate: Some(commit_gate),
+                    },
+                )
+            })
+            .await
+            .map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e.into()),
+            })??;
+        }
+        GameMode::RogueCore => {
+            let rc_zip_path = runtime_assets::ensure_runtime_asset(
+                RuntimeAssetKind::RcZip,
+                &cache_dir,
+                rc_zip_override.as_deref(),
+            )
+            .await
+            .map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e),
+            })?;
+            let ue4ss_zip_path = runtime_assets::ensure_runtime_asset(
+                RuntimeAssetKind::Ue4sslZip,
+                &cache_dir,
+                ue4ss_zip_override.as_deref(),
+            )
+            .await
+            .map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e),
+            })?;
+            tokio::task::spawn_blocking(move || {
+                crate::rogue_core::integrate_rogue_core(
+                    game_pak,
+                    mod_pairs,
+                    RcIntegrateOptions {
+                        rc_zip_path,
+                        ue4ss_zip_path,
+                        commit_gate: Some(commit_gate),
+                    },
+                )
+            })
+            .await
+            .map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e.into()),
+            })??;
+        }
+    }
 
     Ok(())
 }
@@ -496,22 +737,35 @@ impl LintMods {
         let rid = rc.next();
 
         let handle = tokio::task::spawn(async move {
-            let paths_res =
-                resolve_async_ordered(store, ctx.clone(), mods.clone(), rid, tx.clone()).await;
-            let mod_path_pairs_res =
-                paths_res.map(|paths| mods.into_iter().zip(paths).collect::<Vec<_>>());
+            let report_res = match AssertUnwindSafe(async {
+                let paths_res =
+                    resolve_async_ordered(store, ctx.clone(), mods.clone(), rid, tx.clone()).await;
+                let mod_path_pairs_res =
+                    paths_res.map(|paths| mods.into_iter().zip(paths).collect::<Vec<_>>());
 
-            let report_res = match mod_path_pairs_res {
-                Ok(pairs) => tokio::task::spawn_blocking(move || {
-                    crate::mod_lints::run_lints(
-                        &enabled_lints,
-                        pairs.into_iter().collect(),
-                        game_pak_path,
-                    )
-                })
-                .await
-                .unwrap(),
-                Err(e) => Err(e),
+                match mod_path_pairs_res {
+                    Ok(pairs) => tokio::task::spawn_blocking(move || {
+                        crate::mod_lints::run_lints(
+                            &enabled_lints,
+                            pairs.into_iter().collect(),
+                            game_pak_path,
+                        )
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("lint worker panicked: {e}"))
+                    .and_then(|r| r),
+                    Err(e) => Err(e),
+                }
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    error!("lint task panicked: {msg}");
+                    Err(anyhow::anyhow!("Lint task panicked: {msg}"))
+                }
             };
 
             tx.send(Message::LintMods(LintMods {
@@ -519,7 +773,7 @@ impl LintMods {
                 result: report_res,
             }))
             .await
-            .unwrap();
+            .ok();
             ctx.request_repaint();
         });
 
@@ -538,22 +792,32 @@ impl LintMods {
                     app.last_action =
                         Some(LastAction::success("Mod lint report complete".to_string()));
                 }
-                Err(e) => match e.downcast::<IntegrationError>() {
-                    Ok(IntegrationError::NoProvider { url: _, factory }) => {
-                        app.window_provider_parameters =
-                            Some(WindowProviderParameters::new(factory, &app.state));
-                        app.last_action = Some(LastAction::failure("No provider".to_string()));
+                Err(e) => {
+                    app.lint_report_window = None;
+                    match e.downcast::<IntegrationError>() {
+                        Ok(IntegrationError::NoProvider { url: _, factory }) => {
+                            app.window_provider_parameters =
+                                Some(WindowProviderParameters::new(factory, &app.state));
+                            app.last_action = Some(LastAction::failure("No provider".to_string()));
+                        }
+                        Ok(IntegrationError::ModioTokenExpired) => {
+                            app.open_modio_token_prompt();
+                            app.last_action = Some(LastAction::failure(
+                                "mod.io token expired (11005) — please enter a fresh token"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(e) => {
+                            error!("{:#?}\n{}", e, e.backtrace());
+                            app.last_action = Some(LastAction::failure(e.to_string()));
+                        }
                     }
-                    Err(e) => {
-                        error!("{:#?}\n{}", e, e.backtrace());
-                        app.last_action = Some(LastAction::failure(e.to_string()));
-                    }
-                },
+                }
             }
             app.state
                 .store
                 .retain_pending_updates(&mut app.pending_update_mods);
-            app.integrate_rid = None;
+            app.lint_rid = None;
         }
     }
 }
@@ -587,14 +851,13 @@ async fn resolve_async_ordered(
     tokio::spawn(async move {
         while let Some(progress) = rx.recv().await {
             if let Some(spec) = res_map.get(progress.resolution()) {
-                message_tx
+                let _ = message_tx
                     .send(Message::FetchModProgress(FetchModProgress {
                         rid,
                         spec: spec.clone(),
                         progress: progress.into(),
                     }))
-                    .await
-                    .unwrap();
+                    .await;
                 ctx.request_repaint();
             }
         }
@@ -632,14 +895,25 @@ impl FetchModDetails {
         MessageHandle {
             rid,
             handle: tokio::task::spawn(async move {
-                let result = fetch_modio_mod_details(oauth_token, modio_id).await;
+                let result =
+                    match AssertUnwindSafe(fetch_modio_mod_details(oauth_token, modio_id))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(payload) => {
+                            let msg = panic_payload_message(payload);
+                            error!("fetch mod details task panicked: {msg}");
+                            Err(anyhow::anyhow!("Fetch mod details panicked: {msg}"))
+                        }
+                    };
                 tx.send(Message::FetchModDetails(FetchModDetails {
                     rid,
                     result,
                     modio_id,
                 }))
                 .await
-                .unwrap();
+                .ok();
                 ctx.request_repaint();
             }),
             state: (),
@@ -647,8 +921,6 @@ impl FetchModDetails {
     }
 
     fn receive(self, app: &mut App) {
-        let mut to_remove = None;
-
         if let Some(req) = app.fetch_mod_details_rid.get(&self.modio_id)
             && req.rid == self.rid
         {
@@ -661,14 +933,10 @@ impl FetchModDetails {
                 Err(e) => {
                     error!("fetch mod details failed");
                     error!("{:#?}", e);
-                    to_remove = Some(self.modio_id);
                     app.last_action = Some(LastAction::failure("Failed to fetch mod details".to_string()));
                 }
             }
-        }
-
-        if let Some(id) = to_remove {
-            app.fetch_mod_details_rid.remove(&id);
+            app.fetch_mod_details_rid.remove(&self.modio_id);
         }
     }
 }

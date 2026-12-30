@@ -1,29 +1,52 @@
 pub mod config;
+pub mod installation_state;
+pub mod local_mods;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Deref, DerefMut},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
 use fs_err as fs;
-use mint_lib::DRGInstallation;
+use mint_lib::{DRGInstallation, GameMode, RcInstallation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     gui::GuiTheme,
+    gui::SortBy,
     providers::{ModInfo, ModSpecification, ModStore},
     Dirs,
 };
-use crate::{gui::SortBy};
 
 use self::config::ConfigWrapper;
 
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn new_id() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(ID_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    hasher.update(nanos.to_le_bytes());
+    hex::encode(hasher.finalize())[..32].to_string()
+}
+
 /// Mod configuration, holds ModSpecification as well as other metadata
-#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModConfig {
+    #[serde(default = "new_id")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
     pub spec: ModSpecification,
     pub required: bool,
 
@@ -31,6 +54,47 @@ pub struct ModConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub priority: i32,
+}
+
+impl ModConfig {
+    pub fn new(spec: ModSpecification, required: bool) -> Self {
+        Self {
+            id: new_id(),
+            member_id: None,
+            spec,
+            required,
+            enabled: true,
+            priority: 0,
+        }
+    }
+
+    pub fn effective_member_key(&self) -> &str {
+        self.member_id.as_deref().unwrap_or(&self.id)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MemberOverrides(#[serde(default)] pub BTreeMap<String, bool>);
+
+impl MemberOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn enabled(&self, mc: &ModConfig) -> bool {
+        self.0
+            .get(mc.effective_member_key())
+            .copied()
+            .unwrap_or(mc.enabled)
+    }
+
+    pub fn set(&mut self, mc: &ModConfig, enabled: bool) {
+        self.0.insert(mc.effective_member_key().to_string(), enabled);
+    }
+
+    pub fn remove(&mut self, mc: &ModConfig) {
+        self.0.remove(mc.effective_member_key());
+    }
 }
 
 fn default_true() -> bool {
@@ -43,6 +107,10 @@ fn is_zero(value: &i32) -> bool {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModGroup {
+    #[serde(default = "new_id")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint_color: Option<String>,
     pub mods: Vec<ModConfig>,
 }
 
@@ -68,8 +136,39 @@ pub struct ModProfile {
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModOrGroup {
-    Group { group_name: String, enabled: bool },
+    Group {
+        group_name: String,
+        enabled: bool,
+        #[serde(default = "new_id")]
+        id: String,
+        #[serde(default, skip_serializing_if = "MemberOverrides::is_empty")]
+        member_overrides: MemberOverrides,
+    },
     Individual(ModConfig),
+}
+
+impl ModOrGroup {
+    pub fn ui_id(&self) -> &str {
+        match self {
+            ModOrGroup::Group { id, .. } => id,
+            ModOrGroup::Individual(mc) => &mc.id,
+        }
+    }
+
+    pub fn ensure_ids(&mut self) {
+        match self {
+            ModOrGroup::Group { id, .. } => {
+                if id.is_empty() {
+                    *id = new_id();
+                }
+            }
+            ModOrGroup::Individual(mc) => {
+                if mc.id.is_empty() {
+                    mc.id = new_id();
+                }
+            }
+        }
+    }
 }
 
 impl From<ModProfile!["0.0.0"]> for ModProfile!["0.1.0"] {
@@ -105,9 +204,35 @@ pub struct ModData {
     pub groups: BTreeMap<String, ModGroup>,
     #[obake(cfg("0.2.0"))]
     pub groups: BTreeMap<String, ModGroup>,
+    #[obake(cfg("0.2.0"))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bitfix_scripts: Vec<ModConfig>,
 }
 
 impl ModData!["0.2.0"] {
+    pub fn ensure_all_ids(&mut self) {
+        for group in self.groups.values_mut() {
+            if group.id.is_empty() {
+                group.id = new_id();
+            }
+            for mc in &mut group.mods {
+                if mc.id.is_empty() {
+                    mc.id = new_id();
+                }
+            }
+        }
+        for profile in self.profiles.values_mut() {
+            for item in &mut profile.mods {
+                item.ensure_ids();
+            }
+        }
+        for script in &mut self.bitfix_scripts {
+            if script.id.is_empty() {
+                script.id = new_id();
+            }
+        }
+    }
+
     pub fn for_each_mod_predicate<
         F: FnMut(&ModConfig),
         G: FnMut(bool /* mod group enabled? */) -> bool,
@@ -119,16 +244,22 @@ impl ModData!["0.2.0"] {
         mut g: G,
         mut p: P,
     ) {
-        for mod_or_group in &self.profiles.get(profile).unwrap().mods {
+        let Some(prof) = self.profiles.get(profile) else {
+            return;
+        };
+        for mod_or_group in &prof.mods {
             match mod_or_group {
                 ModOrGroup::Group {
                     group_name,
                     enabled,
+                    ..
                 } => {
                     if g(*enabled) {
-                        for mc in &self.groups.get(group_name).unwrap().mods {
-                            if p(mc) {
-                                f(mc);
+                        if let Some(group) = self.groups.get(group_name) {
+                            for mc in &group.mods {
+                                if p(mc) {
+                                    f(mc);
+                                }
                             }
                         }
                     }
@@ -153,16 +284,22 @@ impl ModData!["0.2.0"] {
         mut g: G,
         mut p: P,
     ) {
-        for mod_or_group in &mut self.profiles.get_mut(profile).unwrap().mods {
+        let Some(prof) = self.profiles.get_mut(profile) else {
+            return;
+        };
+        for mod_or_group in &mut prof.mods {
             match mod_or_group {
                 ModOrGroup::Group {
                     group_name,
                     enabled,
+                    ..
                 } => {
                     if g(*enabled) {
-                        for mc in &mut self.groups.get_mut(group_name).unwrap().mods {
-                            if p(mc) {
-                                f(mc);
+                        if let Some(group) = self.groups.get_mut(group_name) {
+                            for mc in &mut group.mods {
+                                if p(mc) {
+                                    f(mc);
+                                }
                             }
                         }
                     }
@@ -180,8 +317,46 @@ impl ModData!["0.2.0"] {
         self.for_each_mod_predicate(profile, f, |_| true, |_| true)
     }
 
-    pub fn for_each_enabled_mod<F: FnMut(&ModConfig)>(&self, profile: &str, f: F) {
-        self.for_each_mod_predicate(profile, f, std::convert::identity, |mc| mc.enabled)
+    pub fn for_each_enabled_mod<F: FnMut(&ModConfig)>(&self, profile: &str, mut f: F) {
+        let Some(prof) = self.profiles.get(profile) else {
+            return;
+        };
+        for mod_or_group in &prof.mods {
+            match mod_or_group {
+                ModOrGroup::Group {
+                    group_name,
+                    enabled,
+                    member_overrides,
+                    ..
+                } => {
+                    if *enabled {
+                        if let Some(group) = self.groups.get(group_name) {
+                            for mc in &group.mods {
+                                if member_overrides.enabled(mc) {
+                                    f(mc);
+                                }
+                            }
+                        }
+                    }
+                }
+                ModOrGroup::Individual(mc) => {
+                    if mc.enabled {
+                        f(mc);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn ordered_enabled_mods(&self, profile: &str) -> Vec<ModConfig> {
+        let mut mods = Vec::new();
+        self.for_each_enabled_mod(profile, |mc| {
+            let mut copy = mc.clone();
+            copy.enabled = true;
+            mods.push(copy);
+        });
+        mods.sort_by_key(|mc| -mc.priority);
+        mods
     }
 
     pub fn for_each_mod_mut<F: FnMut(&mut ModConfig)>(&mut self, profile: &str, f: F) {
@@ -193,20 +368,22 @@ impl ModData!["0.2.0"] {
         profile: &str,
         mut f: F,
     ) -> bool {
-        self.profiles.get(profile).unwrap().mods.iter().any(|m| {
+        let Some(prof) = self.profiles.get(profile) else {
+            return false;
+        };
+        prof.mods.iter().any(|m| {
             let f = &mut f;
             match m {
                 ModOrGroup::Individual(mc) => f(mc, None),
                 ModOrGroup::Group {
                     group_name,
                     enabled,
+                    ..
                 } => self
                     .groups
                     .get(group_name)
-                    .unwrap()
-                    .mods
-                    .iter()
-                    .any(|mc| f(mc, Some(*enabled))),
+                    .map(|g| g.mods.iter().any(|mc| f(mc, Some(*enabled))))
+                    .unwrap_or(false),
             }
         })
     }
@@ -218,27 +395,60 @@ impl ModData!["0.2.0"] {
         profile: &str,
         mut f: F,
     ) -> bool {
-        self.profiles
-            .get_mut(profile)
-            .unwrap()
-            .mods
-            .iter_mut()
-            .any(|m| {
-                let f = &mut f;
-                match m {
-                    ModOrGroup::Individual(mc) => f(mc, None),
-                    ModOrGroup::Group {
-                        group_name,
-                        enabled,
-                    } => self
-                        .groups
-                        .get_mut(group_name)
-                        .unwrap()
-                        .mods
-                        .iter_mut()
-                        .any(|mc| f(mc, Some(enabled))),
+        let Some(prof) = self.profiles.get_mut(profile) else {
+            return false;
+        };
+        prof.mods.iter_mut().any(|m| {
+            let f = &mut f;
+            match m {
+                ModOrGroup::Individual(mc) => f(mc, None),
+                ModOrGroup::Group {
+                    group_name,
+                    enabled,
+                    member_overrides,
+                    ..
+                } => self
+                    .groups
+                    .get_mut(group_name)
+                    .map(|g| {
+                        g.mods.iter_mut().any(|mc| {
+                            if f(mc, Some(enabled)) {
+                                if mc.enabled {
+                                    member_overrides.set(mc, true);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                    .unwrap_or(false),
+            }
+        })
+    }
+
+    pub fn all_referenced_urls(&self) -> BTreeSet<String> {
+        let mut urls = BTreeSet::new();
+        for profile in self.profiles.values() {
+            for item in &profile.mods {
+                match item {
+                    ModOrGroup::Individual(mc) => {
+                        urls.insert(mc.spec.url.clone());
+                    }
+                    ModOrGroup::Group { group_name, .. } => {
+                        if let Some(group) = self.groups.get(group_name) {
+                            for mc in &group.mods {
+                                urls.insert(mc.spec.url.clone());
+                            }
+                        }
+                    }
                 }
-            })
+            }
+        }
+        for script in &self.bitfix_scripts {
+            urls.insert(script.spec.url.clone());
+        }
+        urls
     }
 }
 
@@ -288,6 +498,7 @@ impl From<ModData!["0.1.0"]> for ModData!["0.2.0"] {
                 .map(|(name, profile)| (name, profile.into()))
                 .collect(),
             groups: legacy.groups,
+            bitfix_scripts: Vec::new(),
         }
     }
 }
@@ -299,9 +510,8 @@ impl Default for ModData!["0.2.0"] {
             profiles: [("default".to_string(), Default::default())]
                 .into_iter()
                 .collect(),
-            groups: [("default".to_string(), Default::default())]
-                .into_iter()
-                .collect(),
+            groups: BTreeMap::new(),
+            bitfix_scripts: Vec::new(),
         }
     }
 }
@@ -380,6 +590,10 @@ impl ModData!["0.2.0"] {
 
     pub fn remove_active_profile(&mut self) {
         self.profiles.remove(&self.active_profile);
+        if self.profiles.is_empty() {
+            self.profiles
+                .insert("default".to_string(), Default::default());
+        }
         self.active_profile = self.profiles.keys().next().unwrap().to_string();
     }
 }
@@ -460,9 +674,42 @@ pub struct Config {
     pub show_changelog: bool,
     #[serde(default)]
     pub enable_modded_tag: bool,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub active_game: GameMode,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub rogue_core_pak_path: Option<PathBuf>,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub auto_move_local_mods: bool,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub local_mods_dir: Option<PathBuf>,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default = "default_true")]
+    pub ue4ss_enabled: bool,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub bitfix_enabled: bool,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub strict_cache_update: bool,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default)]
+    pub archive_unused_on_update: bool,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded_import_paths: BTreeSet<PathBuf>,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ue4ss_zip_override: Option<PathBuf>,
+    #[obake(cfg("0.1.0"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rc_zip_override: Option<PathBuf>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct SortingConfig {
     pub sort_category: SortBy,
     pub is_ascending: bool,
@@ -557,6 +804,19 @@ impl Default for Config!["0.1.0"] {
             confirm_deletion: true,
             show_changelog: true,
             enable_modded_tag: false,
+            active_game: GameMode::Drg,
+            rogue_core_pak_path: RcInstallation::find()
+                .as_ref()
+                .map(RcInstallation::main_pak),
+            auto_move_local_mods: false,
+            local_mods_dir: None,
+            ue4ss_enabled: true,
+            bitfix_enabled: false,
+            strict_cache_update: false,
+            archive_unused_on_update: false,
+            excluded_import_paths: BTreeSet::new(),
+            ue4ss_zip_override: None,
+            rc_zip_override: None,
         }
     }
 }
@@ -571,6 +831,7 @@ impl From<Config!["0.0.0"]> for Config!["0.1.0"] {
             confirm_deletion: legacy.confirm_deletion,
             show_changelog: legacy.show_changelog,
             enable_modded_tag: legacy.enable_modded_tag,
+            ..Default::default()
         }
     }
 }
@@ -579,6 +840,7 @@ pub struct State {
     pub dirs: Dirs,
     pub config: ConfigWrapper<VersionAnnotatedConfig>,
     pub mod_data: ConfigWrapper<VersionAnnotatedModData>,
+    pub rc_mod_data: ConfigWrapper<VersionAnnotatedModData>,
     pub mod_notes: ConfigWrapper<VersionAnnotatedModNotes>,
     pub store: Arc<ModStore>,
 }
@@ -589,18 +851,26 @@ impl State {
 
         let config = read_config_or_default(&config_path)?;
         let config = ConfigWrapper::<VersionAnnotatedConfig>::new(&config_path, config);
-        config.save().unwrap();
+        config.save()?;
 
         let legacy_mod_profiles_path = dirs.config_dir.join("profiles.json");
         let mod_data_path = dirs.config_dir.join("mod_data.json");
-        let mod_data = read_mod_data_or_default(&mod_data_path, legacy_mod_profiles_path)?;
+        let mut mod_data = read_mod_data_or_default(&mod_data_path, Some(legacy_mod_profiles_path))?;
+        mod_data.ensure_all_ids();
         let mod_data = ConfigWrapper::<VersionAnnotatedModData>::new(mod_data_path, mod_data);
-        mod_data.save().unwrap();
+        mod_data.save()?;
+
+        let rc_mod_data_path = dirs.config_dir.join("mod_data_rogue_core.json");
+        let mut rc_mod_data = read_mod_data_or_default(&rc_mod_data_path, None)?;
+        rc_mod_data.ensure_all_ids();
+        let rc_mod_data =
+            ConfigWrapper::<VersionAnnotatedModData>::new(rc_mod_data_path, rc_mod_data);
+        rc_mod_data.save()?;
 
         let mod_notes_path = dirs.config_dir.join("mod_notes.json");
         let mod_notes = read_mod_notes_or_default(&mod_notes_path)?;
         let mod_notes = ConfigWrapper::<VersionAnnotatedModNotes>::new(mod_notes_path, mod_notes);
-        mod_notes.save().unwrap();
+        mod_notes.save()?;
 
         let store = ModStore::new(&dirs.cache_dir, &config.provider_parameters)?.into();
 
@@ -608,16 +878,71 @@ impl State {
             dirs,
             config,
             mod_data,
+            rc_mod_data,
             mod_notes,
             store,
         })
+    }
+
+    pub fn active_game(&self) -> GameMode {
+        self.config.active_game
+    }
+
+    pub fn mod_data_for(&self, game: GameMode) -> &ConfigWrapper<VersionAnnotatedModData> {
+        match game {
+            GameMode::Drg => &self.mod_data,
+            GameMode::RogueCore => &self.rc_mod_data,
+        }
+    }
+
+    pub fn mod_data_for_mut(
+        &mut self,
+        game: GameMode,
+    ) -> &mut ConfigWrapper<VersionAnnotatedModData> {
+        match game {
+            GameMode::Drg => &mut self.mod_data,
+            GameMode::RogueCore => &mut self.rc_mod_data,
+        }
+    }
+
+    pub fn active_mod_data(&self) -> &ConfigWrapper<VersionAnnotatedModData> {
+        self.mod_data_for(self.config.active_game)
+    }
+
+    pub fn active_mod_data_mut(&mut self) -> &mut ConfigWrapper<VersionAnnotatedModData> {
+        let game = self.config.active_game;
+        self.mod_data_for_mut(game)
+    }
+
+    pub fn default_local_mods_dir(&self) -> PathBuf {
+        self.dirs.data_dir.join("local_mods")
+    }
+
+    pub fn effective_local_mods_dir(&self) -> PathBuf {
+        self.config
+            .local_mods_dir
+            .clone()
+            .unwrap_or_else(|| self.default_local_mods_dir())
+    }
+
+    pub fn active_pak_path(&self) -> Option<PathBuf> {
+        match self.config.active_game {
+            GameMode::Drg => self.config.drg_pak_path.clone(),
+            GameMode::RogueCore => self.config.rogue_core_pak_path.clone(),
+        }
+    }
+
+    pub fn all_referenced_urls(&self) -> BTreeSet<String> {
+        let mut urls = self.mod_data.all_referenced_urls();
+        urls.extend(self.rc_mod_data.all_referenced_urls());
+        urls
     }
 }
 
 fn read_config_or_default(
     config_path: &PathBuf
 ) -> Result<VersionAnnotatedConfig> {
-    Ok(match fs::read(config_path) {
+    let mut cfg = match fs::read(config_path) {
         Ok(buf) => {
             let config = serde_json::from_slice::<MaybeVersionedConfig>(&buf)
                 .context("failed to deserialize user config into maybe versioned config")?;
@@ -638,38 +963,57 @@ fn read_config_or_default(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => VersionAnnotatedConfig::default(),
         Err(e) => Err(e).context("failed to read `config.json`")?,
-    })
+    };
+    if cfg.drg_pak_path.is_none() {
+        cfg.drg_pak_path = DRGInstallation::find()
+            .as_ref()
+            .map(DRGInstallation::main_pak);
+    }
+    if cfg.rogue_core_pak_path.is_none() {
+        cfg.rogue_core_pak_path = RcInstallation::find()
+            .as_ref()
+            .map(RcInstallation::main_pak);
+    }
+    Ok(cfg)
 }
 
 fn read_mod_data_or_default(
     mod_data_path: &PathBuf,
-    legacy_mod_profiles_path: PathBuf,
+    legacy_mod_profiles_path: Option<PathBuf>,
 ) -> Result<VersionAnnotatedModData> {
     let mod_data = match fs::read(mod_data_path) {
         Ok(buf) => serde_json::from_slice::<MaybeVersionedModData>(&buf)
             .context("failed to deserialize existing `mod_data.json`")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match fs::read(&legacy_mod_profiles_path) {
-                Ok(buf) => {
-                    let mod_data = serde_json::from_slice::<MaybeVersionedModData>(&buf)
-                        .context("failed to deserialize legacy `profiles.json`")?;
-                    fs::remove_file(&legacy_mod_profiles_path)
-                        .context("failed to remove legacy `profiles.json` while migrating")?;
-                    mod_data
+            if let Some(legacy_mod_profiles_path) = legacy_mod_profiles_path {
+                match fs::read(&legacy_mod_profiles_path) {
+                    Ok(buf) => {
+                        let mod_data = serde_json::from_slice::<MaybeVersionedModData>(&buf)
+                            .context("failed to deserialize legacy `profiles.json`")?;
+                        fs::remove_file(&legacy_mod_profiles_path)
+                            .context("failed to remove legacy `profiles.json` while migrating")?;
+                        mod_data
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        MaybeVersionedModData::default()
+                    }
+                    Err(e) => Err(e).context("failed to read legacy `profiles`.json")?,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    MaybeVersionedModData::default()
-                }
-                Err(e) => Err(e).context("failed to read legacy `profiles`.json")?,
+            } else {
+                MaybeVersionedModData::default()
             }
         }
         Err(e) => Err(e).context("failed to read `mod_data`.json")?,
     };
 
     let mod_data = match mod_data {
-        MaybeVersionedModData::Legacy(legacy) => VersionAnnotatedModData::V0_1_0(legacy.into()),
+        MaybeVersionedModData::Legacy(legacy) => VersionAnnotatedModData::V0_2_0(
+            ModData_v0_1_0::from(legacy).into(),
+        ),
         MaybeVersionedModData::Versioned(v) => match v {
-            VersionAnnotatedModData::V0_0_0(md) => VersionAnnotatedModData::V0_1_0(md.into()),
+            VersionAnnotatedModData::V0_0_0(md) => {
+                VersionAnnotatedModData::V0_2_0(ModData_v0_1_0::from(md).into())
+            }
             VersionAnnotatedModData::V0_1_0(md) => VersionAnnotatedModData::V0_2_0(md.into()),
             VersionAnnotatedModData::V0_2_0(md) => VersionAnnotatedModData::V0_2_0(md),
         },
@@ -704,32 +1048,27 @@ mod mod_data_tests {
     use std::collections::BTreeSet;
 
     use super::{
-        ModConfig, ModData_v0_2_0 as ModData, ModGroup, ModOrGroup, ModProfile_v0_2_0 as ModProfile,
+        MemberOverrides, ModConfig, ModData_v0_2_0 as ModData, ModGroup, ModOrGroup,
+        ModProfile_v0_2_0 as ModProfile,
     };
     use crate::providers::ModSpecification;
 
+    fn mk_cfg(url: &str, required: bool, enabled: bool, priority: i32) -> ModConfig {
+        ModConfig {
+            id: super::new_id(),
+            member_id: None,
+            spec: ModSpecification::new(url.to_string()),
+            required,
+            enabled,
+            priority,
+        }
+    }
+
     #[test]
     fn test_for_each_mod() {
-        let mod_1 = ModConfig {
-            spec: ModSpecification::new("a".to_string()),
-            required: false,
-            enabled: false,
-            priority: 50,
-        };
-
-        let mod_2 = ModConfig {
-            spec: ModSpecification::new("b".to_string()),
-            required: true,
-            enabled: false,
-            priority: 50,
-        };
-
-        let mod_3 = ModConfig {
-            spec: ModSpecification::new("c".to_string()),
-            required: false,
-            enabled: true,
-            priority: 50,
-        };
+        let mod_1 = mk_cfg("a", false, false, 50);
+        let mod_2 = mk_cfg("b", true, false, 50);
+        let mod_3 = mk_cfg("c", false, true, 50);
 
         let mod_data = ModData {
             active_profile: "default".to_string(),
@@ -741,6 +1080,8 @@ mod mod_data_tests {
                         ModOrGroup::Group {
                             group_name: "mg1".to_string(),
                             enabled: false,
+                            id: super::new_id(),
+                            member_overrides: MemberOverrides::default(),
                         },
                     ],
                     ignored_dependencies: BTreeSet::new(),
@@ -750,10 +1091,13 @@ mod mod_data_tests {
             groups: [(
                 "mg1".to_string(),
                 ModGroup {
+                    id: super::new_id(),
+                    tint_color: None,
                     mods: vec![mod_2, mod_3],
                 },
             )]
             .into(),
+            bitfix_scripts: Vec::new(),
         };
 
         let mut counter = 0;
@@ -765,26 +1109,9 @@ mod mod_data_tests {
 
     #[test]
     fn test_for_each_enabled_mod() {
-        let mod_1 = ModConfig {
-            spec: ModSpecification::new("a".to_string()),
-            required: false,
-            enabled: false,
-            priority: 50,
-        };
-
-        let mod_2 = ModConfig {
-            spec: ModSpecification::new("b".to_string()),
-            required: true,
-            enabled: false,
-            priority: 50,
-        };
-
-        let mod_3 = ModConfig {
-            spec: ModSpecification::new("c".to_string()),
-            required: false,
-            enabled: true,
-            priority: 50,
-        };
+        let mod_1 = mk_cfg("a", false, false, 50);
+        let mod_2 = mk_cfg("b", true, false, 50);
+        let mod_3 = mk_cfg("c", false, true, 50);
 
         let mod_data = ModData {
             active_profile: "default".to_string(),
@@ -796,6 +1123,8 @@ mod mod_data_tests {
                         ModOrGroup::Group {
                             group_name: "mg1".to_string(),
                             enabled: true,
+                            id: super::new_id(),
+                            member_overrides: MemberOverrides::default(),
                         },
                     ],
                     ignored_dependencies: BTreeSet::new(),
@@ -805,10 +1134,13 @@ mod mod_data_tests {
             groups: [(
                 "mg1".to_string(),
                 ModGroup {
+                    id: super::new_id(),
+                    tint_color: None,
                     mods: vec![mod_2, mod_3],
                 },
             )]
             .into(),
+            bitfix_scripts: Vec::new(),
         };
 
         let mut counter = 0;
@@ -820,26 +1152,9 @@ mod mod_data_tests {
 
     #[test]
     fn test_any_mod() {
-        let mod_1 = ModConfig {
-            spec: ModSpecification::new("a".to_string()),
-            required: false,
-            enabled: false,
-            priority: 50,
-        };
-
-        let mod_2 = ModConfig {
-            spec: ModSpecification::new("b".to_string()),
-            required: true,
-            enabled: false,
-            priority: 50,
-        };
-
-        let mod_3 = ModConfig {
-            spec: ModSpecification::new("c".to_string()),
-            required: false,
-            enabled: true,
-            priority: 50,
-        };
+        let mod_1 = mk_cfg("a", false, false, 50);
+        let mod_2 = mk_cfg("b", true, false, 50);
+        let mod_3 = mk_cfg("c", false, true, 50);
 
         let mod_data = ModData {
             active_profile: "default".to_string(),
@@ -851,6 +1166,8 @@ mod mod_data_tests {
                         ModOrGroup::Group {
                             group_name: "mg1".to_string(),
                             enabled: true,
+                            id: super::new_id(),
+                            member_overrides: MemberOverrides::default(),
                         },
                     ],
                     ignored_dependencies: BTreeSet::new(),
@@ -860,10 +1177,13 @@ mod mod_data_tests {
             groups: [(
                 "mg1".to_string(),
                 ModGroup {
+                    id: super::new_id(),
+                    tint_color: None,
                     mods: vec![mod_2, mod_3],
                 },
             )]
             .into(),
+            bitfix_scripts: Vec::new(),
         };
 
         let any_required = mod_data.any_mod("default", |mc, _| mc.required);
@@ -905,5 +1225,32 @@ mod mod_data_tests {
         let serialized = serde_json::to_string(&profile).unwrap();
         let roundtrip: ModProfile = serde_json::from_str(&serialized).unwrap();
         assert!(roundtrip.ignored_dependencies.contains(&dep));
+    }
+
+    #[test]
+    fn read_config_preserves_explicit_pak_paths_and_handles_null_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let explicit_drg = std::path::PathBuf::from("C:/Custom/DRG/FSD/Content/Paks/FSD-WindowsNoEditor.pak");
+        let explicit_rc = std::path::PathBuf::from("C:/Custom/RogueCore/RogueCore/Content/Paks/RogueCore-Windows.pak");
+        let json = serde_json::json!({
+            "version": "0.1.0",
+            "provider_parameters": {},
+            "drg_pak_path": explicit_drg,
+            "rogue_core_pak_path": explicit_rc,
+        });
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = super::read_config_or_default(&path).unwrap();
+        assert_eq!(loaded.drg_pak_path.as_ref(), Some(&explicit_drg));
+        assert_eq!(loaded.rogue_core_pak_path.as_ref(), Some(&explicit_rc));
+        assert!(!loaded.enable_modded_tag);
+
+        // Config saved by an older v1.0.2 build without rogue_core_pak_path deserializes cleanly.
+        let v102_json = r#"{"version":"0.1.0","provider_parameters":{},"drg_pak_path":"C:/Custom/DRG/FSD/Content/Paks/FSD-WindowsNoEditor.pak"}"#;
+        std::fs::write(&path, v102_json).unwrap();
+        let upgraded = super::read_config_or_default(&path).unwrap();
+        assert_eq!(upgraded.drg_pak_path.as_ref(), Some(&explicit_drg));
+        assert!(!upgraded.enable_modded_tag);
     }
 }

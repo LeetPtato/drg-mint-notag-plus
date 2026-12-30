@@ -24,6 +24,8 @@ description: >-
 
 ## 4. Verify
 ```powershell
+# Do not pass `-D warnings`: `hook` is an artifact bindep with a pre-existing
+# `clippy::upper_case_acronyms` warning in `hook\src\server_list.rs`. Verify 0 warnings in `mint` and `mint_lib`.
 cargo clippy --ignore-rust-version --workspace --all-targets --locked
 cargo test --ignore-rust-version --workspace --locked
 # when hook/ or hook_resolvers/ changed and a local DRG install is available:

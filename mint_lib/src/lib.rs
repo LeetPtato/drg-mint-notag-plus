@@ -4,7 +4,54 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameMode {
+    #[default]
+    Drg,
+    RogueCore,
+}
+
+impl GameMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Drg => "DRG",
+            Self::RogueCore => "DRG:RC",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Drg => "Deep Rock Galactic",
+            Self::RogueCore => "DRG: Rogue Core",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Drg => Self::RogueCore,
+            Self::RogueCore => Self::Drg,
+        }
+    }
+
+    pub fn steam_launch_url(self, rc_app_id_hint: Option<u32>) -> String {
+        match self {
+            Self::Drg => format!("steam://rungameid/{DRG_STEAM_APP_ID}"),
+            Self::RogueCore => {
+                format!(
+                    "steam://rungameid/{}",
+                    rc_app_id_hint.unwrap_or(ROGUE_CORE_RELEASE_APP_ID)
+                )
+            }
+        }
+    }
+}
+
+pub const DRG_STEAM_APP_ID: u32 = 548430;
+pub const ROGUE_CORE_RELEASE_APP_ID: u32 = 2605790;
+pub const ROGUE_CORE_PLAYTEST_APP_ID: u32 = 2860770;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DRGInstallationType {
     Steam,
     Xbox,
@@ -60,7 +107,7 @@ impl DRGInstallationType {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DRGInstallation {
     pub root: PathBuf,
     pub installation_type: DRGInstallationType,
@@ -123,5 +170,89 @@ impl DRGInstallation {
             }
             DRGInstallationType::Xbox => None,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RcInstallation {
+    pub root: PathBuf,
+    pub steam_app_id: Option<u32>,
+}
+
+impl RcInstallation {
+    pub fn find() -> Option<Self> {
+        let mut steamdir = steamlocate::SteamDir::locate()?;
+        for app_id in [ROGUE_CORE_RELEASE_APP_ID, ROGUE_CORE_PLAYTEST_APP_ID] {
+            if let Some(app) = steamdir.app(&app_id) {
+                let candidate = app.path.join("RogueCore/Content/Paks/RogueCore-Windows.pak");
+                if candidate.is_file() {
+                    if let Ok(mut install) = Self::from_pak_path(&candidate) {
+                        install.steam_app_id = Some(app_id);
+                        return Some(install);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn from_pak_path<P: AsRef<Path>>(pak: P) -> Result<Self> {
+        let path = pak.as_ref();
+        if path.is_dir() {
+            let direct = path.join("Content/Paks/RogueCore-Windows.pak");
+            if direct.is_file() {
+                return Self::from_pak_path(direct);
+            }
+            let nested = path.join("RogueCore/Content/Paks/RogueCore-Windows.pak");
+            if nested.is_file() {
+                return Self::from_pak_path(nested);
+            }
+            bail!(
+                "could not find RogueCore-Windows.pak under {}",
+                path.display()
+            );
+        }
+        let pak_name = path
+            .file_name()
+            .context("failed to get Rogue Core pak file name")?
+            .to_string_lossy()
+            .to_lowercase();
+        if pak_name != "roguecore-windows.pak" {
+            bail!("unrecognized Rogue Core pak file name: {pak_name}");
+        }
+        let root = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .context("failed to get Rogue Core pak parent directory")?
+            .to_path_buf();
+        Ok(Self {
+            root,
+            steam_app_id: None,
+        })
+    }
+
+    pub fn binaries_directory(&self) -> PathBuf {
+        self.root.join("Binaries").join("Win64")
+    }
+
+    pub fn paks_path(&self) -> PathBuf {
+        self.root.join("Content").join("Paks")
+    }
+
+    pub fn main_pak(&self) -> PathBuf {
+        self.paks_path().join("RogueCore-Windows.pak")
+    }
+
+    pub fn mod_pak(&self) -> PathBuf {
+        self.paks_path().join(self.mod_pak_name())
+    }
+
+    pub fn mod_pak_name(&self) -> &'static str {
+        "RogueCore-Windows_Mods.pak"
+    }
+
+    pub fn content_prefix(&self) -> &'static str {
+        "RogueCore"
     }
 }

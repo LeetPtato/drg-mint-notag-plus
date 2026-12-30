@@ -1,4 +1,3 @@
-use fs::OpenOptions;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, BufWriter, Cursor, ErrorKind, Read, Seek};
@@ -8,13 +7,25 @@ use anyhow::{Context, Result};
 use fs_err as fs;
 use mint_lib::DRGInstallation;
 use repak::PakWriter;
-use tracing::info;
+use tracing::{info, warn};
 use uasset_utils::splice::{
     extract_tracked_statements, inject_tracked_statements, walk, AssetVersion, TrackedStatement,
 };
 
-use crate::get_pak_from_data;
+use crate::asset_registry::{AssetRegistry, ModRegistry};
 use crate::providers::ModInfo;
+use crate::state::installation_state::InstallGate;
+use crate::ue4ss::{self, Ue4ssModPayload};
+
+#[derive(Debug, Clone, Default)]
+pub struct IntegrateOptions {
+    pub enable_modded_tag: bool,
+    pub ue4ss_enabled: bool,
+    pub ue4ss_zip_path: Option<PathBuf>,
+    pub bitfix_enabled: bool,
+    pub bitfix_scripts: Vec<(String, PathBuf)>,
+    pub commit_gate: Option<InstallGate>,
+}
 
 use unreal_asset::{
     exports::ExportBaseTrait,
@@ -67,6 +78,8 @@ pub fn uninstall<P: AsRef<Path>>(path_pak: P, modio_mods: HashSet<u32>) -> Resul
         .with_context(|| format!("failed to remove {}", path_hook_dll.display()))?;
     }
     uninstall_modio(&installation, modio_mods).ok();
+    ue4ss::cleanup_managed_ue4ss(&installation.binaries_directory())?;
+    crate::bitfix::uninstall_drg_bitfix(&installation)?;
     Ok(())
 }
 
@@ -160,11 +173,58 @@ pub fn integrate<P: AsRef<Path>>(
     mods: Vec<(ModInfo, PathBuf)>,
     enable_modded_tag: bool,
 ) -> Result<(), IntegrationErr> {
+    integrate_with_options(
+        path_pak,
+        mods,
+        IntegrateOptions {
+            enable_modded_tag,
+            ..Default::default()
+        },
+    )
+}
+
+fn collect_drg_unpacked_content(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_drg_unpacked_content(base, &path, out)?;
+        } else {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((format!("FSD/Content/{rel}"), path));
+        }
+    }
+    Ok(())
+}
+
+pub fn integrate_with_options<P: AsRef<Path>>(
+    path_pak: P,
+    mods: Vec<(ModInfo, PathBuf)>,
+    options: IntegrateOptions,
+) -> Result<(), IntegrationErr> {
+    let enable_modded_tag = options.enable_modded_tag;
     let installation = DRGInstallation::from_pak_path(&path_pak).map_err(|e| IntegrationErr {
         mod_ctxt: None,
         kind: IntegrationErrKind::Generic(e),
     })?;
-    let path_mod_pak = installation.paks_path().join("mods_P.pak");
+    let paks_dir = installation.paks_path();
+    fs::create_dir_all(&paks_dir).map_err(|e| IntegrationErr {
+        mod_ctxt: None,
+        kind: IntegrationErrKind::Generic(e.into()),
+    })?;
+    let path_mod_pak = paks_dir.join("mods_P.pak");
 
     let fsd_pak_file = fs::File::open(path_pak.as_ref()).map_err(|e| IntegrationErr {
         mod_ctxt: None,
@@ -177,6 +237,17 @@ pub fn integrate<P: AsRef<Path>>(
             mod_ctxt: None,
             kind: IntegrationErrKind::Repak(e),
         })?;
+
+    let mut asset_registry = fsd_pak
+        .get("FSD/AssetRegistry.bin", &mut fsd_pak_reader)
+        .ok()
+        .and_then(|bytes| match AssetRegistry::read(&bytes) {
+            Ok(ar) => Some(ar),
+            Err(e) => {
+                warn!("could not parse base FSD/AssetRegistry.bin for tag merge: {e:#}");
+                None
+            }
+        });
 
     #[derive(Debug, Default)]
     struct Dir<'a> {
@@ -216,6 +287,14 @@ pub fn integrate<P: AsRef<Path>>(
                 unreal_asset::engine_version::EngineVersion::VER_UE4_27,
                 None,
             )?)
+        }
+    }
+    impl DeferredAssetMut for RawAsset {
+        fn set_uasset(&mut self, data: Vec<u8>) {
+            self.uasset = Some(data);
+        }
+        fn set_uexp(&mut self, data: Vec<u8>) {
+            self.uexp = Some(data);
         }
     }
 
@@ -312,15 +391,17 @@ pub fn integrate<P: AsRef<Path>>(
         })?;
     }
 
+    let temp_mod_pak = tempfile::NamedTempFile::new_in(&paks_dir).map_err(|e| IntegrationErr {
+        mod_ctxt: None,
+        kind: IntegrationErrKind::Generic(e.into()),
+    })?;
     let mut mod_pak = crate::pak_builder()
         .compression([repak::Compression::Zlib])
         .writer(
             BufWriter::new(
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&path_mod_pak)
+                temp_mod_pak
+                    .as_file()
+                    .try_clone()
                     .map_err(|e| IntegrationErr {
                         mod_ctxt: None,
                         kind: IntegrationErrKind::Generic(e.into()),
@@ -333,102 +414,246 @@ pub fn integrate<P: AsRef<Path>>(
 
     #[cfg(feature = "hook")]
     {
-        let path_hook_dll = installation
-            .binaries_directory()
-            .join(installation.installation_type.hook_dll_name());
+        let bin_dir = installation.binaries_directory();
+        fs::create_dir_all(&bin_dir).map_err(|e| IntegrationErr {
+            mod_ctxt: None,
+            kind: IntegrationErrKind::Generic(e.into()),
+        })?;
+        let path_hook_dll = bin_dir.join(installation.installation_type.hook_dll_name());
         let hook_dll = include_bytes!(env!("CARGO_CDYLIB_FILE_HOOK_hook"));
-        if path_hook_dll
-            .metadata()
-            .map(|m| m.len() != hook_dll.len() as u64)
-            .unwrap_or(true)
-        {
-            fs::write(&path_hook_dll, hook_dll)
-                .with_context(|| format!("failed to write hook to {}", path_hook_dll.display()))
+        let needs_update = match fs::read(&path_hook_dll) {
+            Ok(existing) => existing.as_slice() != hook_dll.as_slice(),
+            Err(e) if e.kind() == ErrorKind::NotFound => true,
+            Err(e) => {
+                return Err(IntegrationErr {
+                    mod_ctxt: None,
+                    kind: IntegrationErrKind::Generic(e.into()),
+                });
+            }
+        };
+        if needs_update {
+            let mut tmp = tempfile::NamedTempFile::new_in(&bin_dir).map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e.into()),
+            })?;
+            std::io::Write::write_all(&mut tmp, hook_dll).map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e.into()),
+            })?;
+            tmp.as_file().sync_all().map_err(|e| IntegrationErr {
+                mod_ctxt: None,
+                kind: IntegrationErrKind::Generic(e.into()),
+            })?;
+            tmp.persist(&path_hook_dll)
                 .map_err(|e| IntegrationErr {
                     mod_ctxt: None,
-                    kind: IntegrationErrKind::Generic(e),
+                    kind: IntegrationErrKind::Generic(
+                        anyhow::anyhow!("failed to write hook to {}: {}", path_hook_dll.display(), e.error),
+                    ),
                 })?;
         }
     }
 
     let mut init_spacerig_assets = HashSet::new();
     let mut init_cave_assets = HashSet::new();
-
     let mut added_paths = HashSet::new();
+    let mut ue4ss_payloads: Vec<Ue4ssModPayload> = Vec::new();
+    let mut bitfix_scripts = options.bitfix_scripts.clone();
+    let mut pak_mod_listing_inputs: Vec<(ModInfo, PathBuf)> = Vec::new();
 
     for (mod_info, path) in &mods {
-        let raw_mod_file = fs::File::open(path).map_err(|e| IntegrationErr {
+        if crate::bitfix::is_lua_script(path) {
+            bitfix_scripts.push((mod_info.name.clone(), path.clone()));
+            continue;
+        }
+
+        let has_ue4ss_payload =
+            if let Some(payload) = ue4ss::inspect_mod_for_ue4ss(&mod_info.name, path).map_err(|e| {
+                IntegrationErr {
+                    mod_ctxt: Some(mod_info.clone()),
+                    kind: IntegrationErrKind::Generic(e),
+                }
+            })? {
+                ue4ss_payloads.push(payload);
+                true
+            } else {
+                false
+            };
+
+        if path.is_dir() {
+            let mut wrote_any = false;
+            let content_dir = if path.join("Content").is_dir() {
+                Some(path.join("Content"))
+            } else if path.join("content").is_dir() {
+                Some(path.join("content"))
+            } else {
+                None
+            };
+            if let Some(cd) = content_dir {
+                let mut entries = Vec::new();
+                collect_drg_unpacked_content(&cd, &cd, &mut entries).map_err(|e| IntegrationErr {
+                    mod_ctxt: Some(mod_info.clone()),
+                    kind: IntegrationErrKind::Generic(e),
+                })?;
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (new_path_str, full_path) in entries {
+                    let new_path = Path::new(&new_path_str);
+                    let lowercase = new_path_str.to_ascii_lowercase();
+                    if added_paths.contains(&lowercase) {
+                        continue;
+                    }
+                    if let Some(filename) = new_path.file_name() {
+                        if filename == "AssetRegistry.bin"
+                            || new_path.extension().and_then(OsStr::to_str) == Some("ushaderbytecode")
+                        {
+                            continue;
+                        }
+                        let lower_name = filename.to_string_lossy().to_lowercase();
+                        if lower_name == "initspacerig.uasset" {
+                            init_spacerig_assets.insert(format_soft_class(new_path));
+                        }
+                        if lower_name == "initcave.uasset" {
+                            init_cave_assets.insert(format_soft_class(new_path));
+                        }
+                    }
+                    let file_data = fs::read(&full_path).map_err(|e| IntegrationErr {
+                        mod_ctxt: Some(mod_info.clone()),
+                        kind: IntegrationErrKind::Generic(e.into()),
+                    })?;
+                    if let Some(ar) = asset_registry.as_mut() {
+                        if let Some(stem) = new_path_str.strip_suffix(".uasset") {
+                            ar.populate_from_uasset(stem, &file_data).ok();
+                        }
+                    }
+                    if let Some(raw) = new_path_str
+                        .strip_suffix(".uasset")
+                        .and_then(|p| deferred_assets.get_mut(p))
+                    {
+                        raw.uasset = Some(file_data);
+                    } else if let Some(raw) = new_path_str
+                        .strip_suffix(".uexp")
+                        .and_then(|p| deferred_assets.get_mut(p))
+                    {
+                        raw.uexp = Some(file_data);
+                    } else {
+                        write_file(&mut mod_pak, &file_data, &new_path_str).map_err(|e| {
+                            IntegrationErr {
+                                mod_ctxt: Some(mod_info.clone()),
+                                kind: IntegrationErrKind::Generic(e),
+                            }
+                        })?;
+                        added_paths.insert(lowercase);
+                        wrote_any = true;
+                    }
+                }
+            }
+
+            let pak_dir = path.join("pak");
+            if pak_dir.is_dir() {
+                let mut paks: Vec<PathBuf> = fs::read_dir(&pak_dir)
+                    .map_err(|e| IntegrationErr {
+                        mod_ctxt: Some(mod_info.clone()),
+                        kind: IntegrationErrKind::Generic(e.into()),
+                    })?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(OsStr::to_str)
+                                .is_some_and(|e| e.eq_ignore_ascii_case("pak"))
+                    })
+                    .collect();
+                paks.sort();
+                for p in paks {
+                    let bytes = fs::read(&p).map_err(|e| IntegrationErr {
+                        mod_ctxt: Some(mod_info.clone()),
+                        kind: IntegrationErrKind::Generic(e.into()),
+                    })?;
+                    merge_drg_pak_bytes(
+                        mod_info,
+                        bytes,
+                        &mut mod_pak,
+                        &mut deferred_assets,
+                        &mut init_spacerig_assets,
+                        &mut init_cave_assets,
+                        &mut added_paths,
+                        &mut asset_registry,
+                        &write_file,
+                        &format_soft_class,
+                    )?;
+                    wrote_any = true;
+                }
+            }
+            if wrote_any {
+                pak_mod_listing_inputs.push((mod_info.clone(), path.clone()));
+            }
+            continue;
+        }
+
+        let ext = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "dll" {
+            continue;
+        }
+
+        let raw_bytes = fs::read(path).map_err(|e| IntegrationErr {
             mod_ctxt: Some(mod_info.clone()),
             kind: IntegrationErrKind::Generic(e.into()),
         })?;
-        let mut buf = get_pak_from_data(Box::new(BufReader::new(raw_mod_file))).map_err(|e| {
-            IntegrationErr {
-                mod_ctxt: Some(mod_info.clone()),
-                kind: IntegrationErrKind::Generic(e),
-            }
-        })?;
-        let pak = crate::pak_builder()
-            .reader(&mut buf)
-            .map_err(|e| IntegrationErr {
-                mod_ctxt: Some(mod_info.clone()),
-                kind: IntegrationErrKind::Repak(e),
-            })?;
-
-        let mount = Path::new(pak.mount_point());
-
-        for p in pak.files() {
-            let j = mount.join(&p);
-            let new_path = j
-                .strip_prefix("../../../")
-                .context("prefix does not match")
-                .map_err(|e| IntegrationErr {
+        let mut pak_blobs = Vec::new();
+        if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(&raw_bytes)) {
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| IntegrationErr {
                     mod_ctxt: Some(mod_info.clone()),
-                    kind: IntegrationErrKind::Generic(e),
+                    kind: IntegrationErrKind::Generic(e.into()),
                 })?;
-            let new_path_str = &new_path.to_string_lossy().replace('\\', "/");
-            let lowercase = new_path_str.to_ascii_lowercase();
-            if added_paths.contains(&lowercase) {
-                continue;
-            }
-
-            if let Some(filename) = new_path.file_name() {
-                if filename == "AssetRegistry.bin" {
-                    continue;
-                }
-                if new_path.extension().and_then(std::ffi::OsStr::to_str) == Some("ushaderbytecode")
+                if entry.is_file()
+                    && entry
+                        .enclosed_name()
+                        .and_then(|p| p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()))
+                        .as_deref()
+                        == Some("pak")
                 {
+                    let mut buf = Vec::new();
+                    entry.read_to_end(&mut buf).map_err(|e| IntegrationErr {
+                        mod_ctxt: Some(mod_info.clone()),
+                        kind: IntegrationErrKind::Generic(e.into()),
+                    })?;
+                    pak_blobs.push(buf);
+                }
+            }
+            if pak_blobs.is_empty() {
+                if has_ue4ss_payload {
+                    // Pure UE4SS archive (DLL/JS only, no .pak).
                     continue;
                 }
-                let lower = filename.to_string_lossy().to_lowercase();
-                if lower == "initspacerig.uasset" {
-                    init_spacerig_assets.insert(format_soft_class(new_path));
-                }
-                if lower == "initcave.uasset" {
-                    init_cave_assets.insert(format_soft_class(new_path));
-                }
-            }
-
-            let file_data = pak.get(&p, &mut buf).map_err(|e| IntegrationErr {
-                mod_ctxt: Some(mod_info.clone()),
-                kind: IntegrationErrKind::Repak(e),
-            })?;
-            if let Some(raw) = new_path_str
-                .strip_suffix(".uasset")
-                .and_then(|path| deferred_assets.get_mut(path))
-            {
-                raw.uasset = Some(file_data);
-            } else if let Some(raw) = new_path_str
-                .strip_suffix(".uexp")
-                .and_then(|path| deferred_assets.get_mut(path))
-            {
-                raw.uexp = Some(file_data);
-            } else {
-                write_file(&mut mod_pak, &file_data, new_path_str).map_err(|e| IntegrationErr {
+                return Err(IntegrationErr {
                     mod_ctxt: Some(mod_info.clone()),
-                    kind: IntegrationErrKind::Generic(e),
-                })?;
-                added_paths.insert(lowercase);
+                    kind: IntegrationErrKind::Generic(anyhow::anyhow!("zip does not contain pak")),
+                });
             }
+        } else {
+            pak_blobs.push(raw_bytes);
+        }
+
+        pak_mod_listing_inputs.push((mod_info.clone(), path.clone()));
+        for pak_bytes in pak_blobs {
+            merge_drg_pak_bytes(
+                mod_info,
+                pak_bytes,
+                &mut mod_pak,
+                &mut deferred_assets,
+                &mut init_spacerig_assets,
+                &mut init_cave_assets,
+                &mut added_paths,
+                &mut asset_registry,
+                &write_file,
+                &format_soft_class,
+            )?;
         }
     }
 
@@ -567,7 +792,7 @@ pub fn integrate<P: AsRef<Path>>(
         &mut int_asset,
         init_spacerig_assets,
         init_cave_assets,
-        &mods,
+        &pak_mod_listing_inputs,
     );
 
     let mut int_out = (Cursor::new(vec![]), Cursor::new(vec![]));
@@ -629,10 +854,69 @@ pub fn integrate<P: AsRef<Path>>(
         kind: IntegrationErrKind::Repak(e),
     })?;
 
-    mod_pak.write_index().map_err(|e| IntegrationErr {
+    if let Some(ar) = asset_registry {
+        match ar.write_to_vec() {
+            Ok(ar_bytes) => {
+                write_file(&mut mod_pak, &ar_bytes, "FSD/AssetRegistry.bin").map_err(|e| {
+                    IntegrationErr {
+                        mod_ctxt: None,
+                        kind: IntegrationErrKind::Generic(e),
+                    }
+                })?;
+            }
+            Err(e) => {
+                warn!("failed to serialize merged AssetRegistry.bin: {e:#}");
+            }
+        }
+    }
+
+    let mut writer = mod_pak.write_index().map_err(|e| IntegrationErr {
         mod_ctxt: None,
         kind: IntegrationErrKind::Repak(e),
     })?;
+    io::Write::flush(&mut writer).map_err(|e| IntegrationErr {
+        mod_ctxt: None,
+        kind: IntegrationErrKind::Generic(e.into()),
+    })?;
+    drop(writer);
+    temp_mod_pak
+        .as_file()
+        .sync_all()
+        .map_err(|e| IntegrationErr {
+            mod_ctxt: None,
+            kind: IntegrationErrKind::Generic(e.into()),
+        })?;
+
+    if let Some(gate) = &options.commit_gate {
+        gate.enter_commit_phase();
+    }
+    temp_mod_pak
+        .persist(&path_mod_pak)
+        .map_err(|e| IntegrationErr {
+            mod_ctxt: None,
+            kind: IntegrationErrKind::Generic(anyhow::anyhow!(
+                "failed to replace {}: {}",
+                path_mod_pak.display(),
+                e.error
+            )),
+        })?;
+
+    ue4ss::sync_drg_ue4ss(
+        &installation.binaries_directory(),
+        options.ue4ss_enabled,
+        options.ue4ss_zip_path.as_deref(),
+        &ue4ss_payloads,
+    )
+    .map_err(|e| IntegrationErr {
+        mod_ctxt: None,
+        kind: IntegrationErrKind::Generic(e),
+    })?;
+
+    crate::bitfix::sync_drg_bitfix(&installation, options.bitfix_enabled, &bitfix_scripts)
+        .map_err(|e| IntegrationErr {
+            mod_ctxt: None,
+            kind: IntegrationErrKind::Generic(e),
+        })?;
 
     info!(
         "{} mods installed to {}",
@@ -641,6 +925,117 @@ pub fn integrate<P: AsRef<Path>>(
     );
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+type PakWriteFn<'a, W> = &'a dyn Fn(&mut PakWriter<W>, &[u8], &str) -> Result<()>;
+
+#[allow(clippy::too_many_arguments)]
+fn merge_drg_pak_bytes<W: io::Write + Seek>(
+    mod_info: &ModInfo,
+    pak_bytes: Vec<u8>,
+    mod_pak: &mut PakWriter<W>,
+    deferred_assets: &mut HashMap<&str, impl DeferredAssetMut>,
+    init_spacerig_assets: &mut HashSet<String>,
+    init_cave_assets: &mut HashSet<String>,
+    added_paths: &mut HashSet<String>,
+    asset_registry: &mut Option<AssetRegistry>,
+    write_file: PakWriteFn<'_, W>,
+    format_soft_class: &dyn Fn(&Path) -> String,
+) -> Result<(), IntegrationErr> {
+    let mut buf = Cursor::new(pak_bytes);
+    let pak = crate::pak_builder()
+        .reader(&mut buf)
+        .map_err(|e| IntegrationErr {
+            mod_ctxt: Some(mod_info.clone()),
+            kind: IntegrationErrKind::Repak(e),
+        })?;
+
+    let mount = Path::new(pak.mount_point());
+    let files = pak.files();
+    let mod_registry = asset_registry.as_ref().and_then(|game_ar| {
+        let ar_entry = files
+            .iter()
+            .find(|p| mount.join(p).to_string_lossy().to_ascii_lowercase().ends_with("fsd/assetregistry.bin"))?;
+        let data = pak.get(ar_entry, &mut buf).ok()?;
+        match ModRegistry::parse(&data, game_ar) {
+            Ok(mr) => Some(mr),
+            Err(e) => {
+                warn!("'{}': skipping mod AssetRegistry.bin merge: {e}", mod_info.name);
+                None
+            }
+        }
+    });
+
+    for p in files {
+        let j = mount.join(&p);
+        let new_path = j
+            .strip_prefix("../../../")
+            .context("prefix does not match")
+            .map_err(|e| IntegrationErr {
+                mod_ctxt: Some(mod_info.clone()),
+                kind: IntegrationErrKind::Generic(e),
+            })?;
+        let new_path_str = new_path.to_string_lossy().replace('\\', "/");
+        let lowercase = new_path_str.to_ascii_lowercase();
+        if added_paths.contains(&lowercase) {
+            continue;
+        }
+
+        if let Some(filename) = new_path.file_name() {
+            if filename == "AssetRegistry.bin" {
+                continue;
+            }
+            if new_path.extension().and_then(std::ffi::OsStr::to_str) == Some("ushaderbytecode") {
+                continue;
+            }
+            let lower = filename.to_string_lossy().to_lowercase();
+            if lower == "initspacerig.uasset" {
+                init_spacerig_assets.insert(format_soft_class(new_path));
+            }
+            if lower == "initcave.uasset" {
+                init_cave_assets.insert(format_soft_class(new_path));
+            }
+        }
+
+        let file_data = pak.get(&p, &mut buf).map_err(|e| IntegrationErr {
+            mod_ctxt: Some(mod_info.clone()),
+            kind: IntegrationErrKind::Repak(e),
+        })?;
+        if let Some(ar) = asset_registry.as_mut() {
+            if let Some(stem) = new_path_str.strip_suffix(".uasset") {
+                let merged = mod_registry
+                    .as_ref()
+                    .is_some_and(|mr| mr.copy_rows(ar, stem));
+                if !merged {
+                    ar.populate_from_uasset(stem, &file_data).ok();
+                }
+            }
+        }
+        if let Some(raw) = new_path_str
+            .strip_suffix(".uasset")
+            .and_then(|path| deferred_assets.get_mut(path))
+        {
+            raw.set_uasset(file_data);
+        } else if let Some(raw) = new_path_str
+            .strip_suffix(".uexp")
+            .and_then(|path| deferred_assets.get_mut(path))
+        {
+            raw.set_uexp(file_data);
+        } else {
+            write_file(mod_pak, &file_data, &new_path_str).map_err(|e| IntegrationErr {
+                mod_ctxt: Some(mod_info.clone()),
+                kind: IntegrationErrKind::Generic(e),
+            })?;
+            added_paths.insert(lowercase);
+        }
+    }
+    Ok(())
+}
+
+trait DeferredAssetMut {
+    fn set_uasset(&mut self, data: Vec<u8>);
+    fn set_uexp(&mut self, data: Vec<u8>);
 }
 
 type ImportChain<'a> = Vec<Import<'a>>;

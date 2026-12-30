@@ -62,6 +62,14 @@ impl LintCtxt {
         MultiplePakFilesHandler: FnMut(ModSpecification),
     {
         for (mod_spec, mod_pak_path) in &self.mods {
+            if mod_pak_path.is_dir() {
+                continue;
+            }
+            if let Some(ext) = mod_pak_path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("lua") {
+                    continue;
+                }
+            }
             let maybe_archive_reader = Box::new(BufReader::new(fs::File::open(mod_pak_path)?));
             let bufs = match lint_get_all_files_from_data(maybe_archive_reader) {
                 Ok(bufs) => bufs,
@@ -89,6 +97,11 @@ impl LintCtxt {
                     PakOrNotPak::NotPak(_) => None,
                 })
                 .collect::<Vec<_>>();
+
+            if individual_pak_readers.is_empty() {
+                // Pure UE4SS DLL/JS archive with no PAK entries.
+                continue;
+            }
 
             if individual_pak_readers.len() > 1 {
                 if let Some(ref mut handler) = multiple_pak_files_handler {

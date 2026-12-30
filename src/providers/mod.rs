@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -77,6 +78,7 @@ pub struct ModStore {
     providers: Providers,
     cache: ProviderCache,
     blob_cache: BlobCache,
+    metadata_revision: AtomicU64,
 }
 
 impl ModStore {
@@ -104,7 +106,16 @@ impl ModStore {
             providers: RwLock::new(providers),
             cache: Arc::new(RwLock::new(cache)),
             blob_cache: BlobCache::new(cache_path.as_ref().join("blobs")),
+            metadata_revision: AtomicU64::new(1),
         })
+    }
+
+    pub fn metadata_revision(&self) -> u64 {
+        self.metadata_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_metadata_revision(&self) {
+        self.metadata_revision.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn get_provider_factories() -> impl Iterator<Item = &'static ProviderFactory> {
@@ -208,6 +219,7 @@ impl ModStore {
                 .await?
             {
                 ModResponse::Resolve(m) => {
+                    self.bump_metadata_revision();
                     return Ok((original_spec, m));
                 }
                 ModResponse::Redirect(redirected_spec) => spec = redirected_spec,
@@ -257,7 +269,8 @@ impl ModStore {
         update: bool,
         tx: Option<Sender<FetchProgress>>,
     ) -> Result<PathBuf> {
-        self.get_provider(&res.url)?
+        let path = self
+            .get_provider(&res.url)?
             .fetch_mod(
                 res,
                 update,
@@ -265,21 +278,41 @@ impl ModStore {
                 &self.blob_cache.clone(),
                 tx,
             )
-            .await
+            .await?;
+        self.bump_metadata_revision();
+        Ok(path)
     }
 
     pub async fn update_cache(&self) -> Result<HashSet<u32>> {
+        self.update_cache_with_options(false).await
+    }
+
+    pub async fn update_cache_with_options(&self, strict: bool) -> Result<HashSet<u32>> {
         self.blob_cache.clear_timestamps();
         let providers = self.providers.read().unwrap().clone();
         let mut pending_updates = HashSet::new();
         for (name, provider) in providers.iter() {
             info!("updating cache for {name} provider");
             let updated = provider
-                .update_cache(self.cache.clone(), &self.blob_cache)
+                .update_cache_with_options(self.cache.clone(), &self.blob_cache, strict)
                 .await?;
             pending_updates.extend(updated);
         }
+        self.bump_metadata_revision();
         Ok(pending_updates)
+    }
+
+    pub fn archive_unused_mods(
+        &self,
+        referenced_urls: &BTreeSet<String>,
+        data_dir: &Path,
+    ) -> Result<usize> {
+        let archived =
+            modio::archive_unused_modio_cache(referenced_urls, &self.cache, data_dir)?;
+        if archived > 0 {
+            self.bump_metadata_revision();
+        }
+        Ok(archived)
     }
 
     pub fn has_pending_update(
@@ -302,6 +335,97 @@ impl ModStore {
         self.get_provider(&spec.url)
             .ok()?
             .get_mod_info(spec, self.cache.clone(), &self.blob_cache)
+    }
+
+    /// Non-blocking variant for UI rendering: never opens `.zip` archives or calls
+    /// `fs::metadata` on uncached local mod paths on the UI thread. Returns any local
+    /// `PathBuf` whose mtime or `LocalModKind` still needs background probing.
+    pub fn get_mod_info_nonblocking(
+        &self,
+        spec: &ModSpecification,
+    ) -> (Option<ModInfo>, Option<PathBuf>) {
+        if file::is_local_file_url_in_memory(&spec.url) {
+            let path = Path::new(&spec.url);
+            let cached_mtime = self.blob_cache.peek_path_mtime(path);
+            let cached_kind = self.blob_cache.peek_local_mod_kind(path);
+            let needs_probe = (cached_mtime.is_none() || cached_kind.is_none())
+                .then(|| path.to_path_buf());
+            let info = file::build_file_mod_info(spec, cached_mtime.flatten());
+            return (Some(info), needs_probe);
+        }
+        (self.get_mod_info(spec), None)
+    }
+
+    pub fn get_local_mod_kind(&self, path: &Path) -> file::LocalModKind {
+        self.blob_cache.get_local_mod_kind(path)
+    }
+
+    pub fn peek_local_mod_kind(&self, path: &Path) -> Option<file::LocalModKind> {
+        self.blob_cache.peek_local_mod_kind(path)
+    }
+
+    pub fn prefetch_local_paths_async(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+        on_done: impl FnOnce() + Send + 'static,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut to_probe = Vec::new();
+        {
+            let ts_lock = self.blob_cache.timestamps.read().unwrap();
+            let kind_lock = self.blob_cache.local_kinds.read().unwrap();
+            let mut inflight = self.blob_cache.in_flight_local.lock().unwrap();
+            for p in paths {
+                if ts_lock.contains_key(&p) && kind_lock.contains_key(&p) {
+                    continue;
+                }
+                if inflight.insert(p.clone()) {
+                    to_probe.push(p);
+                }
+            }
+        }
+        if to_probe.is_empty() {
+            return;
+        }
+        let store = Arc::clone(self);
+        let work = move || {
+            struct InFlightGuard {
+                set: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+                paths: Vec<PathBuf>,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut lock) = self.set.lock() {
+                        for p in &self.paths {
+                            lock.remove(p);
+                        }
+                    }
+                }
+            }
+            let guard = InFlightGuard {
+                set: Arc::clone(&store.blob_cache.in_flight_local),
+                paths: to_probe,
+            };
+            for p in &guard.paths {
+                let _ = store.blob_cache.get_path_mtime(p);
+                let _ = store.blob_cache.get_local_mod_kind(p);
+            }
+            drop(guard);
+            store.bump_metadata_revision();
+            on_done();
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            std::thread::spawn(work);
+        }
+    }
+
+    pub fn clear_local_caches(&self) {
+        self.blob_cache.clear_timestamps();
+        self.bump_metadata_revision();
     }
 
     pub fn is_pinned(&self, spec: &ModSpecification) -> bool {
@@ -513,6 +637,14 @@ pub trait ModProvider: Send + Sync {
         cache: ProviderCache,
         blob_cache: &BlobCache,
     ) -> Result<HashSet<u32>>;
+    async fn update_cache_with_options(
+        &self,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+        _strict: bool,
+    ) -> Result<HashSet<u32>> {
+        self.update_cache(cache, blob_cache).await
+    }
     /// Check if provider is configured correctly
     async fn check(&self) -> Result<()>;
     fn get_mod_info(
@@ -592,6 +724,8 @@ pub struct BlobRef(String);
 pub struct BlobCache {
     path: PathBuf,
     timestamps: Arc<RwLock<HashMap<PathBuf, Option<u64>>>>,
+    local_kinds: Arc<RwLock<HashMap<PathBuf, file::LocalModKind>>>,
+    in_flight_local: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
 }
 
 impl BlobCache {
@@ -600,6 +734,8 @@ impl BlobCache {
         Self {
             path: path.as_ref().to_path_buf(),
             timestamps: Default::default(),
+            local_kinds: Default::default(),
+            in_flight_local: Default::default(),
         }
     }
 
@@ -634,6 +770,23 @@ impl BlobCache {
 
     pub(crate) fn clear_timestamps(&self) {
         self.timestamps.write().unwrap().clear();
+        self.local_kinds.write().unwrap().clear();
+    }
+
+    pub(crate) fn peek_local_mod_kind(&self, path: &Path) -> Option<file::LocalModKind> {
+        self.local_kinds.read().unwrap().get(path).copied()
+    }
+
+    pub(crate) fn get_local_mod_kind(&self, path: &Path) -> file::LocalModKind {
+        if let Some(cached) = self.peek_local_mod_kind(path) {
+            return cached;
+        }
+        let kind = file::classify_local_mod(path);
+        self.local_kinds
+            .write()
+            .unwrap()
+            .insert(path.to_path_buf(), kind);
+        kind
     }
 
     pub(crate) fn get_blob_mtime(&self, blob: &BlobRef) -> Option<u64> {
@@ -641,15 +794,23 @@ impl BlobCache {
         self.get_path_mtime(&path)
     }
 
+    pub(crate) fn peek_path_mtime(&self, path: &Path) -> Option<Option<u64>> {
+        self.timestamps.read().unwrap().get(path).copied()
+    }
+
     pub(crate) fn get_path_mtime(&self, path: &Path) -> Option<u64> {
-        if let Some(&cached) = self.timestamps.read().unwrap().get(path) {
+        if let Some(cached) = self.peek_path_mtime(path) {
             return cached;
         }
-        let mtime = fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
+        let mtime = match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => file::dir_max_mtime(path),
+            Ok(meta) => meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+            Err(_) => None,
+        };
         self.timestamps
             .write()
             .unwrap()

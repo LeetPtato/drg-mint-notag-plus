@@ -7,12 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mockall::{automock, predicate::*};
 
 use anyhow::{bail, Context, Result};
+use fs_err as fs;
 use reqwest::{Request, Response};
 use reqwest_middleware::{Middleware, Next};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use task_local_extensions::Extensions;
 use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
+
+use crate::error::IntegrationError;
 
 use super::{
     ApprovalStatus, BlobCache, BlobRef, FetchProgress, ModInfo, ModProvider, ModProviderCache,
@@ -81,13 +84,67 @@ impl<M: DrgModio + 'static> ModioProvider<M> {
     }
 }
 
+fn deserialize_u32_map<'de, D, V>(deserializer: D) -> std::result::Result<HashMap<u32, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: DeserializeOwned,
+{
+    let raw = HashMap::<String, V>::deserialize(deserializer)?;
+    let mut out = HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let id = k.parse::<u32>().map_err(serde::de::Error::custom)?;
+        out.insert(id, v);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnavailableModRecord {
+    pub last_checked_secs: u64,
+    pub retry_after_secs: u64,
+    pub attempts: u32,
+    pub reason: String,
+}
+
+impl UnavailableModRecord {
+    fn new(now_secs: u64, reason: String) -> Self {
+        let delay = 3600u64;
+        Self {
+            last_checked_secs: now_secs,
+            retry_after_secs: now_secs.saturating_add(delay),
+            attempts: 1,
+            reason,
+        }
+    }
+
+    fn bump(&mut self, now_secs: u64, reason: String) {
+        self.attempts = self.attempts.saturating_add(1);
+        let shift = (self.attempts.saturating_sub(1)).min(8);
+        let delay = (3600u64.saturating_mul(1u64 << shift)).min(7 * 86_400);
+        self.last_checked_secs = now_secs;
+        self.retry_after_secs = now_secs.saturating_add(delay);
+        self.reason = reason;
+    }
+
+    fn should_skip(&self, now_secs: u64) -> bool {
+        now_secs < self.retry_after_secs
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModioCache {
     mod_id_map: HashMap<String, u32>,
+    #[serde(deserialize_with = "deserialize_u32_map")]
     modfile_blobs: HashMap<u32, BlobRef>,
+    #[serde(deserialize_with = "deserialize_u32_map")]
     dependencies: HashMap<u32, Vec<u32>>,
+    #[serde(deserialize_with = "deserialize_u32_map")]
     mods: HashMap<u32, ModioMod>,
     last_update_time: Option<SystemTime>,
+    #[serde(default, deserialize_with = "deserialize_u32_map")]
+    pub unavailable_mods: HashMap<u32, UnavailableModRecord>,
+    #[serde(default)]
+    pub unavailable_names: HashMap<String, UnavailableModRecord>,
 }
 
 impl Default for ModioCache {
@@ -98,8 +155,103 @@ impl Default for ModioCache {
             dependencies: Default::default(),
             mods: Default::default(),
             last_update_time: Some(SystemTime::now()),
+            unavailable_mods: Default::default(),
+            unavailable_names: Default::default(),
         }
     }
+}
+
+pub(crate) fn archive_unused_modio_cache(
+    referenced_urls: &BTreeSet<String>,
+    cache: &ProviderCache,
+    data_dir: &std::path::Path,
+) -> Result<usize> {
+    let mut keep_ids = HashSet::new();
+    let mut keep_names = HashSet::new();
+    for url in referenced_urls {
+        if let Ok(parsed) = parse_url(url) {
+            if let Some(id) = parsed.mod_id {
+                keep_ids.insert(id);
+            }
+            keep_names.insert(parsed.name_id.to_string());
+        }
+    }
+
+    let mut lock = cache.write().unwrap();
+    let Some(prov) = lock.get::<ModioCache>(MODIO_PROVIDER_ID) else {
+        return Ok(0);
+    };
+    for name in &keep_names {
+        if let Some(&id) = prov.mod_id_map.get(name) {
+            keep_ids.insert(id);
+        }
+    }
+    // Keep transitive dependencies of referenced mods.
+    let mut queue: Vec<u32> = keep_ids.iter().copied().collect();
+    while let Some(id) = queue.pop() {
+        if let Some(deps) = prov.dependencies.get(&id) {
+            for &dep in deps {
+                if keep_ids.insert(dep) {
+                    queue.push(dep);
+                }
+            }
+        }
+    }
+
+    let prov = lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID);
+    let unused_ids: Vec<u32> = prov
+        .mods
+        .keys()
+        .copied()
+        .filter(|id| !keep_ids.contains(id))
+        .collect();
+    if unused_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let archive_path = data_dir.join("deprecated_mods.json");
+    let mut archived: HashMap<String, ModioMod> = fs::read(&archive_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for id in &unused_ids {
+        if let Some(mod_) = prov.mods.remove(id) {
+            prov.mod_id_map.remove(&mod_.name_id);
+            prov.dependencies.remove(id);
+            prov.unavailable_mods.remove(id);
+            archived.insert(id.to_string(), mod_);
+        }
+    }
+
+    fs::create_dir_all(data_dir)?;
+    let tmp = tempfile::NamedTempFile::new_in(data_dir)?;
+    serde_json::to_writer_pretty(tmp.as_file(), &archived)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&archive_path)?;
+    lock.save()?;
+    Ok(unused_ids.len())
+}
+
+fn is_token_expired_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("11005")
+        || text.contains("401 Unauthorized")
+        || text.to_ascii_lowercase().contains("expired access token")
+        || text.to_ascii_lowercase().contains("malformed oauth")
+}
+
+fn is_not_found_or_unavailable_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    text.contains("404")
+        || text.contains("not found")
+        || text.contains("unavailable")
+        || text.contains("14004")
+        || text.contains("14001")
+}
+
+fn is_rate_limit_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    text.contains("429") || text.contains("rate limit") || text.contains("too many requests")
 }
 
 #[typetag::serde]
@@ -274,11 +426,14 @@ impl Middleware for LoggingMiddleware {
             let res = next.clone().run(req.try_clone().unwrap(), extensions).await;
             if let Ok(res) = &res {
                 if let Some(retry) = res.headers().get("retry-after") {
-                    info!("retrying after: {}...", retry.to_str().unwrap());
-                    tokio::time::sleep(tokio::time::Duration::from_secs(
-                        retry.to_str().unwrap().parse::<u64>().unwrap(),
-                    ))
-                    .await;
+                    let secs = retry
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(5)
+                        .min(60);
+                    info!("retrying after {secs}s...");
+                    tokio::time::sleep(tokio::time::Duration::from_secs(secs)).await;
                     continue;
                 }
             }
@@ -783,11 +938,25 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
         cache: ProviderCache,
         blob_cache: &BlobCache,
     ) -> Result<HashSet<u32>> {
-        use futures::stream::{self, StreamExt, TryStreamExt};
+        self.update_cache_with_options(cache, blob_cache, false)
+            .await
+    }
+
+    async fn update_cache_with_options(
+        &self,
+        cache: ProviderCache,
+        blob_cache: &BlobCache,
+        strict: bool,
+    ) -> Result<HashSet<u32>> {
+        use futures::stream::{self, StreamExt};
 
         let now = SystemTime::now();
+        let now_secs = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-        let (last_update, name_map, previous_latest) = {
+        let (last_update, name_map, previous_latest, unavailable_mods) = {
             let cache = cache.read().unwrap();
             let Some(prov) = cache.get::<ModioCache>(MODIO_PROVIDER_ID) else {
                 return Ok(HashSet::new()); // no existing mods, nothing to update
@@ -802,32 +971,51 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
                     .iter()
                     .map(|(id, mod_)| (*id, mod_.latest_modfile))
                     .collect::<HashMap<_, _>>(),
+                prov.unavailable_mods.clone(),
             )
         };
+
+        let active_ids: Vec<u32> = name_map
+            .keys()
+            .copied()
+            .filter(|id| {
+                unavailable_mods
+                    .get(id)
+                    .map(|r| !r.should_skip(now_secs))
+                    .unwrap_or(true)
+            })
+            .collect();
+
+        if active_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
 
         let last_update = last_update
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .unwrap_or_default();
 
-        let mod_ids = self
+        let mod_ids = match self
             .modio
-            .fetch_mod_updates_since(
-                name_map.keys().cloned().collect::<Vec<u32>>(),
-                last_update.as_secs(),
-            )
-            .await?;
+            .fetch_mod_updates_since(active_ids, last_update.as_secs())
+            .await
+        {
+            Ok(ids) => ids,
+            Err(e) if is_token_expired_error(&e) => {
+                return Err(IntegrationError::ModioTokenExpired.into());
+            }
+            Err(e) if !strict && is_rate_limit_error(&e) => {
+                warn!("mod.io rate limit during cache check; keeping cached metadata: {e:#}");
+                return Ok(HashSet::new());
+            }
+            Err(e) => return Err(e),
+        };
 
-        // TODO most of this is ripped from generic provider code. the resolution process is overly
-        // complex and should be redone now that there's a much better understanding of what
-        // exactly is required
         let mut to_resolve = mod_ids
             .iter()
             .filter_map(|id| name_map.get(id).map(|name| format_spec(name, *id, None)))
             .collect::<HashSet<_>>();
 
         let mut mods_map = HashMap::new();
-
-        // used to deduplicate dependencies from mods already present in the mod list
         let mut precise_mod_specs = HashSet::new();
 
         pub async fn resolve_mod<M: DrgModio>(
@@ -847,25 +1035,72 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
             }
         }
 
+        let mut had_transient_error = false;
         while !to_resolve.is_empty() {
-            for (u, m) in stream::iter(
-                to_resolve
-                    .iter()
-                    .map(|u| resolve_mod(self, cache.clone(), blob_cache, u.to_owned())),
-            )
-            .boxed()
-            .buffer_unordered(5)
-            .try_collect::<Vec<_>>()
-            .await?
-            {
-                precise_mod_specs.insert(m.spec.clone());
-                mods_map.insert(u, m);
-                to_resolve.clear();
-                for m in mods_map.values() {
-                    for d in &m.suggested_dependencies {
-                        if !precise_mod_specs.contains(d) {
-                            to_resolve.insert(d.clone());
+            let batch: Vec<ModSpecification> = to_resolve.drain().collect();
+            let results: Vec<(ModSpecification, Result<(ModSpecification, ModInfo)>)> =
+                stream::iter(batch.into_iter().map(|spec| {
+                    let cache = cache.clone();
+                    async move {
+                        let res = resolve_mod(self, cache, blob_cache, spec.clone()).await;
+                        (spec, res)
+                    }
+                }))
+                .boxed()
+                .buffer_unordered(5)
+                .collect::<Vec<_>>()
+                .await;
+
+            for (orig_spec, res) in results {
+                match res {
+                    Ok((u, m)) => {
+                        if let Some(mod_id) = m.modio_id {
+                            let mut lock = cache.write().unwrap();
+                            let c = lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID);
+                            c.unavailable_mods.remove(&mod_id);
+                            c.unavailable_names.remove(&parse_url(&u.url).map(|p| p.name_id.to_string()).unwrap_or_default());
                         }
+                        precise_mod_specs.insert(m.spec.clone());
+                        mods_map.insert(u, m);
+                    }
+                    Err(e) if is_token_expired_error(&e) => {
+                        return Err(IntegrationError::ModioTokenExpired.into());
+                    }
+                    Err(e) if is_not_found_or_unavailable_error(&e) => {
+                        warn!(
+                            "preserving cached metadata for unavailable mod.io mod {}: {e:#}",
+                            orig_spec.url
+                        );
+                        if let Ok(parsed) = parse_url(&orig_spec.url) {
+                            let mut lock = cache.write().unwrap();
+                            let c = lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID);
+                            if let Some(mod_id) = parsed.mod_id {
+                                c.unavailable_mods
+                                    .entry(mod_id)
+                                    .and_modify(|r| r.bump(now_secs, e.to_string()))
+                                    .or_insert_with(|| UnavailableModRecord::new(now_secs, e.to_string()));
+                            }
+                            c.unavailable_names
+                                .entry(parsed.name_id.to_string())
+                                .and_modify(|r| r.bump(now_secs, e.to_string()))
+                                .or_insert_with(|| UnavailableModRecord::new(now_secs, e.to_string()));
+                        }
+                    }
+                    Err(e) if !strict => {
+                        had_transient_error = true;
+                        warn!(
+                            "skipping mod.io update error for {} (keeping cached data): {e:#}",
+                            orig_spec.url
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            for m in mods_map.values() {
+                for d in &m.suggested_dependencies {
+                    if !precise_mod_specs.contains(d) {
+                        to_resolve.insert(d.clone());
                     }
                 }
             }
@@ -900,7 +1135,9 @@ impl<M: DrgModio + Send + Sync> ModProvider for ModioProvider<M> {
             })
             .collect::<HashSet<_>>();
 
-        c.last_update_time = Some(now);
+        if !had_transient_error {
+            c.last_update_time = Some(now);
+        }
         lock.save()?;
 
         Ok(pending_updates)
@@ -1415,5 +1652,58 @@ mod test {
             .await
             .unwrap();
         assert!(pending3.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_update_cache_preserves_404_unavailable_mod() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blob_cache = BlobCache::new(temp_dir.path());
+        let blob_1 = blob_cache.write(b"cached-zip").unwrap();
+
+        let cache = Arc::new(RwLock::new(ConfigWrapper::<VersionAnnotatedCache>::memory(
+            VersionAnnotatedCache::default(),
+        )));
+        {
+            let mut lock = cache.write().unwrap();
+            let c = lock.get_mut::<ModioCache>(MODIO_PROVIDER_ID);
+            c.mod_id_map.insert("gone-mod".to_string(), 7);
+            c.dependencies.insert(7, vec![]);
+            c.mods.insert(
+                7,
+                ModioMod {
+                    name_id: "gone-mod".to_string(),
+                    name: "Gone Mod".to_string(),
+                    latest_modfile: Some(77),
+                    modfiles: vec![ModioFile {
+                        id: 77,
+                        date_added: 100,
+                        version: None,
+                        changelog: None,
+                    }],
+                    tags: HashSet::new(),
+                },
+            );
+            c.modfile_blobs.insert(77, blob_1);
+        }
+
+        let mut mock = MockDrgModio::new();
+        mock.expect_fetch_mod_updates_since()
+            .returning(|_, _| Ok(HashSet::from([7])));
+        mock.expect_fetch_mod()
+            .returning(|_| bail!("404 not found"));
+
+        let provider = ModioProvider::new(mock);
+        let pending = provider
+            .update_cache_with_options(cache.clone(), &blob_cache, false)
+            .await
+            .unwrap();
+        assert!(pending.is_empty());
+
+        let lock = cache.read().unwrap();
+        let c = lock.get::<ModioCache>(MODIO_PROVIDER_ID).unwrap();
+        // Existing cached mod metadata and blob reference must be preserved.
+        assert!(c.mods.contains_key(&7));
+        assert!(c.modfile_blobs.contains_key(&77));
+        assert!(c.unavailable_mods.contains_key(&7));
     }
 }
